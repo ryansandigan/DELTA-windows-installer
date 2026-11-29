@@ -56,7 +56,7 @@
 #      so a typo like POSTGRES_VERSON is caught even on a run where the
 #      correctly-spelled key also happens to be present.
 #
-# Future optional keys (POSTGRES_SHA256, POSTGIS_SHA256, NODE_SHA256,
+# Future optional keys (POSTGRES_SHA256, POSTGIS_SHA256,
 # NGINX_SHA256, IIS_VERSION, IIS_URL, DELTA_RUNTIME_VERSION, etc. - see the
 # feature request this file implements) need NO parser changes to be read
 # from .env.installer: $Script:InstallerConfig exposes every key present
@@ -81,6 +81,10 @@ $Script:RequiredInstallerConfigKeys = @(
     'NODE_VERSION',
     'NODE_INSTALLER',
     'NODE_URL',
+    # Required, like WINSW_SHA256: the official nodejs.org SHA-256 of
+    # NODE_INSTALLER. setup.ps1 never runs a Node.js MSI that does not
+    # match it, so it must never be silently skippable either.
+    'NODE_SHA256',
 
     # PostgreSQL
     'POSTGRES_VERSION',

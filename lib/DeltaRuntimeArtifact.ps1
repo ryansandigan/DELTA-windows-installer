@@ -474,7 +474,12 @@ function Update-DeltaRuntimeArtifact {
     #>
     param(
         [Parameter(Mandatory)][string]$RuntimeDirectory,
-        [Parameter(Mandatory)][string]$ProjectRoot
+        [Parameter(Mandatory)][string]$ProjectRoot,
+        # Installer v1.0.14: the runtime version the operator already saw and
+        # approved on setup.ps1's first screen. Only when the latest release
+        # is exactly that version is the "newer runtime available" prompt
+        # skipped; any other version is asked about as before.
+        [AllowNull()][AllowEmptyString()][string]$ApprovedVersion
     )
 
     Write-PhaseBanner 'DELTA Runtime Artifact'
@@ -530,7 +535,14 @@ function Update-DeltaRuntimeArtifact {
         return
     }
 
-    $decision = Read-DeltaRuntimeUpdateChoice -LocalVersion $localVersion -LatestVersion $latest.Version
+    if ($ApprovedVersion -and $latest.Version -eq $ApprovedVersion) {
+        Write-Host ''
+        Write-Host "Bundled runtime $localVersion; downloading $($latest.Version), as approved."
+        $decision = 'Update'
+    }
+    else {
+        $decision = Read-DeltaRuntimeUpdateChoice -LocalVersion $localVersion -LatestVersion $latest.Version
+    }
     if ($decision -eq 'Continue') {
         Write-Detail 'Continuing with the bundled runtime.'
         return

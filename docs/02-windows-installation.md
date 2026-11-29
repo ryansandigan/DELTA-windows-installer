@@ -11,7 +11,7 @@
 | Requirement | Notes |
 |---|---|
 | Windows Server 2022 | x64 |
-| Node.js 24.x (Windows x64 build) | No version is pinned by the artifact — see [06 #10](06-deployment-risks.md#node-version-unpinned). Validate against this artifact before treating any specific 24.x build as final. |
+| Node.js 24.x (Windows x64 build) | The artifact pins no version (see [06 #10](06-deployment-risks.md#node-version-unpinned)). The installer ships a recommended security baseline (`NODE_VERSION` in `.env.installer`, currently 24.22.3) — a minimum to recommend, not an exact version to enforce. See [§Node.js version policy](#nodejs-version-policy). |
 | PostgreSQL for Windows | The EDB distribution is the standard choice; ships a Stack Builder companion tool for extensions. `setup.ps1`'s `Install-PostgreSql` function (Phase 2A) now automates this step — see [§Automated installer status](#automated-installer-status). |
 | PostGIS extension for that PostgreSQL install | Installed via Stack Builder, **before** running database initialization — see [06 #6](06-deployment-risks.md#postgis-installation). `CREATE EXTENSION` cannot install PostGIS itself. Not yet automated (Phase 2B, planned) — see [§Automated installer status](#automated-installer-status). |
 | Nginx for Windows | Any recent stable release; used purely as a reverse proxy, no Windows-specific module requirements. |
@@ -73,7 +73,7 @@ Steps 1–2 above are being replaced by a PowerShell installer (`setup.ps1`), bu
 | Step | Automated by | Status |
 |---|---|---|
 | DELTA runtime artifact (`dts_shared_binary`) acquisition/update | `setup.ps1` — `Update-DeltaRuntimeArtifact` (**Phase 0**, `lib\DeltaRuntimeArtifact.ps1`) | ✅ Implemented — runs first, before every other phase. Checks the bundled artifact against the [DELTA GitHub Releases API](https://api.github.com/repos/PreventionWeb/delta/releases/latest); downloads automatically if missing, prompts (default: keep bundled) if a newer release exists, and continues on GitHub connectivity failure as long as a bundled artifact already exists. See [08 — Phase 0](08-development-roadmap.md#phase-0--delta-runtime-artifact-management). |
-| Node.js 24.x installation | `setup.ps1` — `Install-NodeJs` (Phase 1) | ✅ Implemented |
+| Node.js 24.x installation | `setup.ps1` — `Resolve-NodeJsRuntimePlan` / `Install-NodeJs` (Phase 1) | ✅ Implemented — baseline policy since installer v1.0.14: never downgrades, offers an upgrade for an older Node.js, and verifies the MSI's SHA-256. See [§Node.js version policy](#nodejs-version-policy). |
 | PostgreSQL server installation | `setup.ps1` — `Install-PostgreSql` (**Phase 2A**) | ✅ Implemented — detects an existing install, silently installs via the EDB installer's own unattended mode, validates the service and `psql`/`postgres` binaries. If a matching install is already running, offers to reuse it instead — see [§Reusing an existing PostgreSQL installation](#reusing-an-existing-postgresql-installation). |
 | PostGIS installation | Not yet automated (**Phase 2B**, planned) | ⬜ Still manual — install via Stack Builder as described in [Prerequisites](#prerequisites) above |
 | DELTA database initialization | Not yet automated (**Phase 2C**, planned) | ⬜ Still manual — continue using `init_db.bat` per [§Running the installer scripts](#running-the-installer-scripts) below |
@@ -82,6 +82,107 @@ Steps 1–2 above are being replaced by a PowerShell installer (`setup.ps1`), bu
 
 Do not assume PostGIS or the DELTA database are handled by running `setup.ps1` today — only run it for Node.js and the bare PostgreSQL server, then continue the rest of this guide manually until Phases 2B and 2C land. This section will be updated as each phase completes; the authoritative status lives in [08](08-development-roadmap.md#progress-dashboard), not here.
 
+## Node.js version policy
+
+Since installer **v1.0.14**, `NODE_VERSION` in `.env.installer` is the **recommended security baseline**: the latest Node.js 24.x LTS security release that has been checked on nodejs.org. It is the version the installer installs when it installs anything, and a minimum it recommends. It is **not** an exact version that must match. Until v1.0.13, any installed version other than the exact pin made setup run the pinned MSI. Over a newer Node.js that failed with MSI error 1603, because Windows Installer refuses to downgrade.
+
+| Installed Node.js | What setup does | Blocks? |
+|---|---|---|
+| None | Installs the baseline. | Only if the install fails and still no usable Node.js exists |
+| `node.exe` found, but `node -v` gives nothing usable | Installs the baseline. | Only if the install fails |
+| Same as the baseline | Keeps it. | No |
+| Newer 24.x | Keeps it. Never downgrades. | No |
+| Newer major (25.x, 26.x, …) | Keeps it, with a warning that DELTA has not been validated on that major. | No |
+| Older 24.x, or an older major | Warns, then **asks** whether to upgrade to the baseline. Declining keeps the existing Node.js and continues. | No |
+
+- **Setup blocks only when no usable Node.js runtime exists at the end of Phase 1.** That covers a runtime that cannot run and an install that genuinely failed, never a version number on its own. The error lists what was found before and after, the MSI log paths, and the next steps.
+- **A failed upgrade is not a failed installation.** If the MSI fails both of its bounded attempts, or exits 0 but the old `node.exe` still resolves first, setup re-detects the runtime. If the old runtime still works, setup continues with a warning that the upgrade did **not** take effect. It never reports an upgrade that the re-detected `node -v` does not show.
+- **The upgrade prompt has no default.** Every other prompt in this installer treats Enter as No. This one requires an explicit `Y` or `N`, because either silent choice is wrong on a production server: replacing its runtime without being asked, or leaving known security fixes uninstalled. After five unusable answers (which is also what a closed stdin produces), the upgrade is treated as declined, and setup says so. A "No" is never remembered, so the question comes back on the next run.
+- **The MSI is SHA-256 verified.** `NODE_SHA256` is mandatory and holds the official digest from `https://nodejs.org/dist/v<NODE_VERSION>/SHASUMS256.txt`. Every copy is checked before use: a cached file, a copy reused from a neighbouring installer directory, or a fresh download. A mismatching file is deleted and fetched once more. If it still mismatches, *that MSI* is not run, which blocks setup only when no usable Node.js exists.
+- **Order:** the decision is made before DELTA is stopped (`Resolve-NodeJsRuntimePlan` runs before `Suspend-DeltaRuntimeForDeployment`). That covers detection, the prompt, and obtaining and verifying the MSI. As a result, a declined upgrade, a failed download, or a checksum mismatch never leaves a running DELTA stopped. A run that cannot end with a usable Node.js stops while DELTA is still serving. The MSI itself runs only after DELTA is suspended, so it never replaces a `node.exe` that the service holds open.
+- **One rule set, three gates.** All three Node.js checks share `Get-DeltaNodeRuntimeState` and the pure decision functions `Get-DeltaNodeRuntimeAssessment` / `Resolve-DeltaNodeRuntimeOutcome` in `lib\DeltaInstaller.Common.ps1`. The checks are the up-front decision, the retry usability test, and the post-install validation, and they share PATH resolution, version parsing, and policy. Covered by `tools\test-delta-node-version-policy.ps1`.
+- **No vulnerability claims.** The installer does not say that any version is free of vulnerabilities. It says only whether the installed version is below, at, or above the baseline, and points to the [Node.js security advisories](https://nodejs.org/en/blog/vulnerability).
+
+**Bumping the baseline:** change `NODE_VERSION`, `NODE_INSTALLER`, `NODE_URL` and `NODE_SHA256` together, and only to a release confirmed on nodejs.org (`dist/index.json` shows it as a 24.x LTS security release with a `win-x64-msi` file). Copy the digest from that release's `SHASUMS256.txt`, never from memory.
+
+## First screen: installation detection and the proposed operation
+
+Since installer **v1.0.14**, `setup.ps1` no longer asks someone with a normal existing deployment to pick "1. Update DELTA" from a menu. It first checks the machine, read-only (`Get-DeltaInstallationFacts`). It checks:
+
+- the `HKLM\SOFTWARE\PreventionWeb\DELTA` registration;
+- the actual application directory and its deployed runtime version;
+- `.env` and its `DATABASE_URL`;
+- the database's schema version, read through that `DATABASE_URL`;
+- whether DELTA runs as the `DeltaApp` Windows service or in the legacy launch mode (installer v1.0.11 and earlier, with no service);
+- this installer's own artifact, and the latest published runtime.
+
+It then shows what it found and the target versions, together with **one** proposed operation (`Resolve-DeltaInstallationState`):
+
+| Detected state | Proposed | Enter means |
+|---|---|---|
+| Nothing DELTA-related on the machine | Install | exit |
+| A complete deployment that is behind: runtime, schema, installer registration, or legacy launch mode (e.g. installer v1.0.11 + runtime 0.2.3, no service) | Update, listing each reason (`runtime 0.2.3 -> 0.3.3`, `installer 1.0.11 -> 1.0.14`, `launch mode: legacy -> DeltaApp Windows service`) | exit |
+| Complete and current | nothing | management menu |
+| Deployment or database newer than what this installer would deploy | nothing (an update would be a downgrade) | management menu |
+| **Incomplete**: registered directory missing, files without `.env`, runtime files missing, no usable `DATABASE_URL`, or the configured database missing/uninitialized/unreadable | **no default** | (invalid) |
+| **Ambiguous**: the registry and `C:\DELTA` point at different deployments | **no default** | (invalid) |
+
+The answers are:
+
+- `Y` carries out the proposed operation. `1` is also accepted for an Update, matching the old menu.
+- `M` opens the management menu. It is unchanged: Update, Reinstall, service repair, Start/Stop/Restart, e-mail, password reset, access guide.
+- `N` exits **without changing anything**.
+- For an incomplete or ambiguous state, `R` runs the full installer with every choice asked explicitly. Such a state is never overwritten on a single keypress.
+
+After five unusable answers (which is also what a closed stdin produces), setup exits without changes.
+
+A confirmed Update is not asked again later. Setup uses the detected application directory and the Upgrade lifecycle, and downloads the runtime version that was shown, but only if the latest release is still exactly that version. Every safety gate below still runs. Update and Reinstall chosen from the management menu keep all their original prompts. A database that cannot be reached during detection is shown as "verified before anything changes"; it is never treated as a reason to call the installation broken.
+## Deployment safety: staging, database preflight, backups, activation
+
+Since installer **v1.0.14**, an install or update changes nothing on the server until the new runtime artifact, the prerequisites, the existing database and the migration plan have all been checked, and backups have been taken and verified. The order:
+
+| # | Step | What changes |
+|---|---|---|
+| 1 | `Update-DeltaRuntimeArtifact` downloads (SHA-256 verified) or keeps the artifact | The artifact is **staged** in the installer folder only. Nothing is deployed yet. |
+| 2 | `Assert-DeltaStagedArtifactContract` validates the staged artifact's database contract | Nothing. An invalid contract stops setup with DELTA still running. |
+| 3 | `Resolve-NodeJsRuntimePlan` (see above) | Nothing yet. |
+| 4 | `Invoke-DeltaEarlyDatabasePreflight`: read-only. Uses the existing `.env`'s `DATABASE_URL` to read the database's schema and plan against the staged artifact | Nothing. A database the artifact cannot carry (newer, unknown version, broken chain) stops setup **before DELTA is stopped**. If the database cannot be reached here, the check is deferred to step 6. |
+| 5 | Suspend DELTA, choose the lifecycle, install Node.js / PostgreSQL / PostGIS | Prerequisites only. |
+| 6 | `Resolve-DeltaDatabasePlan`: the authoritative decision (database name, Upgrade / Recreate / Keep / Initialize) and plan. Then `New-DeltaDeploymentBackup` | Backups only. Blocked plans, a declined Recreate, Keep with a mismatched schema, and any failed backup all stop setup here. |
+| 7 | `Install-DeltaRuntime`, dependencies, directories | **First change to the deployment.** |
+| 8 | `Complete-DatabaseSetup` carries out the plan. The deployed SQL must match the verified staged copy | The migration runs in **one transaction**, verified before commit (see [04](04-database.md#the-installers-schema-gate-v1014-artifact-driven)). |
+| 9 | Start, then `Confirm-DeltaRuntimeStarted` (process, port, HTTP), then `Confirm-DeltaDeploymentActivated` | Activation. |
+
+**Backups** go to `<AppRoot>-backups\<yyyy-MM-dd-HHmmss>\` (`C:\DELTA-backups\...` by default):
+
+- `runtime\`: the deployed runtime, including `node_modules`, `.env` and, when service-managed, `service\`. Copied with robocopy, which handles paths beyond MAX_PATH, and then verified by a second, list-only pass. `uploads\` and `logs\` are not copied: no path ever replaces or deletes them, and they stay in place.
+- `<database>.dump`: `pg_dump -Fc`. Before the dump, setup checks the free disk space. After it, the dump must read back with `pg_restore --list` and must contain the `dts_system_info` data. Taken whenever the database will be migrated or dropped.
+- `RECOVERY.txt`: the exact full-rollback commands for these files, written before anything changes. If setup stops, what happened is appended to it.
+
+Backups are never deleted automatically.
+
+**Activation is verified, not assumed.** "Update complete" is reported, and `RuntimeVersion`/`SchemaVersion` are recorded under `HKLM\SOFTWARE\PreventionWeb\DELTA`, only after these checks pass:
+
+- the deployed runtime has the verified artifact's package version and database-contract fingerprint;
+- the database is at the artifact's schema;
+- the service, when service-managed, is running;
+- DELTA answers over HTTP.
+
+The completion screen shows the runtime before and after, the schema before and after, and where the backups are.
+
+**When setup stops**, `Invoke-DeltaFailureRecovery` works out the safe action from what actually happened:
+
+| Where it stopped | Database | What setup does / tells you |
+|---|---|---|
+| Before step 7 | unchanged | Nothing was deployed: the new artifact was only staged. If DELTA was stopped, setup says so and gives the start command. |
+| Steps 7-8, migration failed or never ran | **verified unchanged** (the transaction rolled back) | **Restores the previous application files automatically** from the verified backup, then gives the start command. This is safe because files and database match again. |
+| After the migration committed (activation or startup failed) | **changed** | Never rolls the code back on its own: the previous version does not match the new schema. Offers (A) fix forward: fix the cause and re-run setup, which finds the schema current. Or (B) full rollback: stop, `pg_restore --clean --if-exists --create` the dump, restore `runtime\`, restore the previous launch mode, start. |
+
+The **launch mode** is restored together with the files, whether automatically or by the printed rollback. The service definition is generated against the deployed `node_modules`, so a definition written for the new runtime may not start the previous one.
+
+- `service\` is part of the runtime backup, but the file mirror never deletes it on its own.
+- If the backup holds `service\` (a service-managed deployment), those service files are restored.
+- If it does not (a legacy deployment from installer v1.0.11 or earlier), the `DeltaApp` service registered by the update is removed, and DELTA is started the way it ran before.
 ## Reusing an existing PostgreSQL installation
 
 When `setup.ps1` finds a PostgreSQL installation matching the required major version (16.x) with its service already running, it does not silently skip past it — it asks:
@@ -103,7 +204,7 @@ Port:         5432
 - **If it doesn't exist yet**, it's simply created via `init_db.ps1`, then `upgrade_database.ps1` runs unconditionally right after — see below.
 - **If it already exists**, `upgrade_database.ps1` runs against it unconditionally — no prompt of any kind. There is no option to recreate an existing DELTA database as part of this flow, and no confirmation asking whether to. Database recreation is not part of the normal install/update path; if it's ever needed, it belongs in a separate, dedicated maintenance operation, never here.
 
-Either way — freshly initialized or already existing — `upgrade_database.ps1` always runs against the database before setup continues, applying the self-selecting `upgrade_from_*.sql` chain if the schema version is behind, or reporting that no migration was necessary if it's already current (see [04 — Upgrade mechanism](04-database.md#upgrade-mechanism)). There is no way to keep an existing DELTA database without its schema version being checked — a database at an unrecognized version, or one where the check genuinely fails, stops setup before the application starts or the installation is registered.
+Either way — freshly initialized or already existing — `upgrade_database.ps1` always runs against the database before setup continues, applying the self-selecting `upgrade_from_*.sql` chain if the schema version is behind, or reporting that no migration was necessary if it's already current (see [04 — Upgrade mechanism](04-database.md#upgrade-mechanism)). There is no way to keep an existing DELTA database without its schema version being checked. Since v1.0.14 that check, against the artifact's own migration contract, runs **before** any application file is replaced (see [§Deployment safety](#deployment-safety-staging-database-preflight-backups-activation)). A database the artifact cannot carry to its schema stops setup with the previous deployment untouched.
 
 The application directory's `.env` (`C:\DELTA\.env` by default — see [§Deployment layout](#deployment-layout)) is regenerated with the resulting `DATABASE_URL` in every case.
 

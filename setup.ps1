@@ -163,12 +163,50 @@ $Script:DeltaRuntimeSourceDirectory = Join-Path -Path $Script:ProjectRoot -Child
 # Write-Success/Write-PhaseBanner/Stop-Setup from the dot-source above.
 . (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaRuntimeArtifact.ps1')
 
+# Artifact-driven database schema contract, migration planning, transactional
+# migration and verified pg_dump backups (installer v1.0.14) - shared with
+# init_db.ps1 and upgrade_database.ps1. See that file's own header.
+. (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaDatabaseMigration.ps1')
+
+# ---------------------------------------------------------------------------
+# Deployment safety state (installer v1.0.14)
+#
+# $Script:DeltaArtifactContract  Assert-DeltaStagedArtifactContract: the
+#                                validated contract of the STAGED artifact.
+# $Script:DeltaDatabaseName /
+# $Script:DeltaDatabaseDecision /
+# $Script:DeltaDatabasePlan      Resolve-DeltaDatabasePlan: which database,
+#                                what to do with it (Initialize | Upgrade |
+#                                Recreate | Keep) and the migration plan -
+#                                all decided before any application file is
+#                                replaced. Complete-DatabaseSetup only
+#                                carries the decision out.
+# $Script:DeltaDeploymentState   What this run has actually done so far -
+#                                backups, stopped app, replaced files,
+#                                database changes, activation. The top-level
+#                                catch reads it to decide what recovery is
+#                                safe (Invoke-DeltaFailureRecovery).
+# ---------------------------------------------------------------------------
+$Script:DeltaArtifactContract = $null
+$Script:DeltaDatabaseName     = $null
+$Script:DeltaDatabaseDecision = $null
+$Script:DeltaDatabasePlan     = $null
+$Script:DeltaDeploymentState  = $null
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
+# NODE_VERSION is the recommended security BASELINE, not an exact-match
+# requirement (installer v1.0.14 - see the "Node.js version policy" section
+# of lib\DeltaInstaller.Common.ps1 and docs/02-windows-installation.md).
+# NODE_SHA256 is the official SHA-256 of NODE_INSTALLER from nodejs.org's
+# SHASUMS256.txt; the MSI is never run without matching it.
 $Script:RequiredNodeVersion = $Script:InstallerConfig.NODE_VERSION
 $Script:NodeDownloadUrl     = $Script:InstallerConfig.NODE_URL
+$Script:NodeInstallerSha256 = $Script:InstallerConfig.NODE_SHA256
+$Script:NodeInstallerFailure = $null   # Get-NodeInstaller: why no MSI was returned
+$Script:NodeRuntimePlan      = $null   # Resolve-NodeJsRuntimePlan -> Install-NodeJs
 $Script:WorkingDirectory    = Join-Path -Path $env:TEMP -ChildPath 'delta-setup'
 
 # Downloaded installers are cached project-locally in .\installers (sibling
@@ -648,8 +686,414 @@ function Invoke-DeltaServiceLifecycleRepair {
     return 'Repaired'
 }
 
+# ---------------------------------------------------------------------------
+# Installation-state detection and proposed operation (installer v1.0.14)
+#
+# setup.ps1's first screen no longer asks an operator with a normal,
+# existing deployment to pick "1. Update DELTA" from a menu. It cross-checks
+# what is actually on the machine, classifies it, shows the detected and
+# target versions with ONE proposed operation, and asks for an explicit
+# confirmation before anything changes:
+#
+#   Get-DeltaInstallationFacts      read-only evidence: registry, the actual
+#                                   application directory and runtime,
+#                                   .env, the database (through .env), the
+#                                   Windows service / legacy launch mode,
+#                                   this installer's own artifact and the
+#                                   latest published runtime
+#   Resolve-DeltaInstallationState  pure classification + proposal
+#   Show-MainMenu                   presentation + the confirmation
+#
+# Declining changes nothing. "M" opens the unchanged management menu
+# (Show-DeltaManagementMenu), so Reinstall, service repair, Start/Stop and
+# the maintenance actions all stay reachable. Incomplete or ambiguous states
+# never get a default operation - they are shown, and the operator must pick
+# a path explicitly from the management menu.
+# ---------------------------------------------------------------------------
+
+$Script:DeltaApprovedOperation      = $null   # 'Install' | 'Update' once confirmed on the first screen
+$Script:DeltaApprovedAppRoot        = $null   # the detected application directory the Update targets
+$Script:DeltaApprovedRuntimeVersion = $null   # the runtime version shown and approved (Update only)
+
+function Get-DeltaInstallationFacts {
+    <#
+      Read-only. Gathers every piece of evidence the classification needs
+      and nothing else: no prompt, no download (one GitHub API GET for the
+      latest release's version), no write. Database reads are SELECTs via
+      the existing .env's own DATABASE_URL, best effort.
+    #>
+    param([string]$LegacyInstallPath = 'C:\DELTA')
+
+    $f = [ordered]@{
+        InstallerVersion      = $Script:DeltaInstallerVersion
+        RegistryPresent       = $false
+        RegistryInstallPath   = $null
+        RegistryVersion       = $null
+        RegistryPathExists    = $false
+        LegacyPath            = $LegacyInstallPath
+        LegacyEnvPresent      = $false
+        LegacyItemsPresent    = $false
+        AppRoot               = $null
+        AppRootExists         = $false
+        DeployedVersion       = $null
+        RuntimeFilesPresent   = $false
+        EnvPresent            = $false
+        DatabaseUrlValid      = $false
+        DatabaseName          = $null
+        ServiceInstalled      = $false
+        ServiceHealthy        = $false
+        RuntimeStatus         = $null
+        DatabaseChecked       = $false
+        DatabaseReachable     = $false
+        DatabaseExists        = $false
+        DatabaseInitialized   = $false
+        DatabaseVersion       = $null
+        BundledVersion        = $null
+        BundledSchema         = $null
+        LatestVersion         = $null
+    }
+
+    $reg = Get-ItemProperty -LiteralPath $Script:DeltaRegistryKeyPath -ErrorAction SilentlyContinue
+    if ($reg) {
+        $f.RegistryPresent     = $true
+        $f.RegistryInstallPath = Get-RegistryPropertyValue -InputObject $reg -Name 'InstallPath'
+        $f.RegistryVersion     = Get-RegistryPropertyValue -InputObject $reg -Name 'Version'
+        $f.RegistryPathExists  = [bool]($f.RegistryInstallPath -and (Test-Path -LiteralPath $f.RegistryInstallPath -PathType Container))
+    }
+
+    $f.LegacyEnvPresent = Test-Path -LiteralPath (Join-Path -Path $LegacyInstallPath -ChildPath '.env')
+    foreach ($item in 'package.json', 'uploads', 'logs', 'build') {
+        if (Test-Path -LiteralPath (Join-Path -Path $LegacyInstallPath -ChildPath $item)) { $f.LegacyItemsPresent = $true }
+    }
+
+    $f.AppRoot = if ($f.RegistryPathExists) { $f.RegistryInstallPath }
+                 elseif ($f.LegacyEnvPresent -or $f.LegacyItemsPresent) { $LegacyInstallPath }
+                 elseif ($f.RegistryInstallPath) { $f.RegistryInstallPath }
+                 else { $null }
+
+    if ($f.AppRoot -and (Test-Path -LiteralPath $f.AppRoot -PathType Container)) {
+        $f.AppRootExists = $true
+        $f.DeployedVersion = Get-DeltaDeployedRuntimeVersion -AppRoot $f.AppRoot
+        $f.RuntimeFilesPresent = [bool]($f.DeployedVersion -and (Test-Path -LiteralPath (Join-Path -Path $f.AppRoot -ChildPath 'build')))
+        $envPath = Join-Path -Path $f.AppRoot -ChildPath '.env'
+        $f.EnvPresent = Test-Path -LiteralPath $envPath
+        $url = $null
+        if ($f.EnvPresent) {
+            $url = ConvertFrom-DatabaseUrl -DatabaseUrl (Get-EnvFileValue -Path $envPath -Key 'DATABASE_URL')
+            if ($url) { $f.DatabaseUrlValid = $true; $f.DatabaseName = $url.DatabaseName }
+        }
+
+        try {
+            $rawPort = if ($f.EnvPresent) { Get-EnvFileValue -Path $envPath -Key 'PORT' } else { $null }
+            $port = if ($rawPort -and (Test-ValidTcpPort -Value $rawPort)) { [int]$rawPort } else { $Script:DefaultDeltaBackendPort }
+            $runtime = Get-DeltaRuntimeState -AppRoot $f.AppRoot -Port $port
+            $f.ServiceInstalled = [bool]$runtime.ServiceInstalled
+            $f.ServiceHealthy   = [bool]($runtime.ServiceInstalled -and -not $runtime.ServiceDamaged)
+            $f.RuntimeStatus    = $runtime.State
+        }
+        catch { $f.RuntimeStatus = 'Unknown' }
+
+        if ($url) {
+            $pg = Find-PostgresInstallation
+            if ($pg.Found -and $pg.PsqlPath) {
+                $connection = New-DeltaPgConnection -BinDirectory (Split-Path -Path $pg.PsqlPath -Parent) -PostgresHost $url.PostgresHost `
+                    -Port $url.Port -Username $url.Username -Password $url.Password
+                $db = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $url.DatabaseName
+                $f.DatabaseChecked     = $true
+                $f.DatabaseReachable   = [bool]($db.Reachable -and -not $db.Error)
+                $f.DatabaseExists      = [bool]$db.Exists
+                $f.DatabaseInitialized = [bool]$db.Initialized
+                $f.DatabaseVersion     = $db.Version
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath (Join-Path -Path $Script:DeltaRuntimeSourceDirectory -ChildPath 'package.json')) {
+        $bundled = Get-DeltaArtifactSchemaContract -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory
+        $f.BundledVersion = $bundled.PackageVersion
+        if ($bundled.IsValid) { $f.BundledSchema = $bundled.TargetSchemaVersion }
+    }
+    $latest = Get-DeltaLatestReleaseInfo
+    if ($latest) { $f.LatestVersion = $latest.Version }
+
+    return [pscustomobject]$f
+}
+
+function Compare-DeltaLooseVersion {
+    <# -1 / 0 / 1, or $null when either side cannot be compared. #>
+    param([AllowNull()][string]$Left, [AllowNull()][string]$Right)
+    if (-not $Left -or -not $Right) { return $null }
+    $l = ConvertTo-DeltaComparableVersion -RawVersion $Left
+    $r = ConvertTo-DeltaComparableVersion -RawVersion $Right
+    if (-not $l -or -not $r) { return $null }
+    return $l.CompareTo($r)
+}
+
+function Resolve-DeltaInstallationState {
+    <#
+      Pure. Classifies the facts and proposes at most ONE operation.
+
+      State                Proposal  Meaning
+      Fresh                Install   nothing DELTA-related on this machine
+      UpdateAvailable      Update    a complete, consistent deployment that
+                                     is behind: runtime, database schema,
+                                     installer registration, or launch mode
+                                     (a legacy deployment with no Windows
+                                     service, e.g. installer v1.0.11)
+      Current              Manage    complete and up to date - no mutation
+                                     is proposed
+      NewerThanInstaller   Manage    the deployment or its database is newer
+                                     than what this installer would deploy -
+                                     an update would be a downgrade
+      Incomplete           Review    something a deployment needs is missing
+      Ambiguous            Review    the evidence disagrees about which
+                                     deployment this is
+
+      Review never carries a default operation: the operator has to pick a
+      path (Reinstall, repair, ...) explicitly, so an incomplete or ambiguous
+      installation is never overwritten on a single keypress.
+    #>
+    param([Parameter(Mandatory)]$Facts)
+
+    $findings = New-Object System.Collections.Generic.List[string]
+    $reasons  = New-Object System.Collections.Generic.List[string]
+    $target   = if ($Facts.LatestVersion) { $Facts.LatestVersion } else { $Facts.BundledVersion }
+    $result = { param($state, $proposal)
+        [pscustomobject]@{
+            State          = $state
+            Proposal       = $proposal
+            AppRoot        = $Facts.AppRoot
+            TargetVersion  = $target
+            UpdateReasons  = $reasons.ToArray()
+            Findings       = $findings.ToArray()
+            LaunchMode     = if ($Facts.ServiceInstalled) { 'Windows service' } elseif ($Facts.AppRootExists) { 'Legacy (no Windows service)' } else { $null }
+        }
+    }
+
+    $nothingRegistered = -not $Facts.RegistryPresent -or -not $Facts.RegistryInstallPath
+    if ($nothingRegistered -and -not $Facts.LegacyEnvPresent -and -not $Facts.LegacyItemsPresent) {
+        return (& $result 'Fresh' 'Install')
+    }
+
+    # Ambiguity: two different places both look like the deployment.
+    if ($Facts.RegistryPathExists -and $Facts.LegacyEnvPresent -and
+        ($Facts.RegistryInstallPath.TrimEnd('\') -ne $Facts.LegacyPath.TrimEnd('\'))) {
+        $findings.Add("The registry points at $($Facts.RegistryInstallPath), but $($Facts.LegacyPath) also holds a configured deployment (.env).")
+        return (& $result 'Ambiguous' 'Review')
+    }
+    if ($Facts.RegistryPresent -and $Facts.RegistryInstallPath -and -not $Facts.RegistryPathExists) {
+        if ($Facts.LegacyEnvPresent -or $Facts.LegacyItemsPresent) {
+            $findings.Add("The registry points at $($Facts.RegistryInstallPath), which does not exist; $($Facts.LegacyPath) holds DELTA files instead.")
+            return (& $result 'Ambiguous' 'Review')
+        }
+        $findings.Add("DELTA is registered at $($Facts.RegistryInstallPath), but that directory does not exist.")
+        return (& $result 'Incomplete' 'Review')
+    }
+
+    if (-not $Facts.RuntimeFilesPresent) { $findings.Add("No complete DELTA runtime in $($Facts.AppRoot) (package.json / build missing or unreadable).") }
+    if (-not $Facts.EnvPresent)          { $findings.Add("No configuration (.env) in $($Facts.AppRoot).") }
+    elseif (-not $Facts.DatabaseUrlValid) { $findings.Add('The .env has no usable DATABASE_URL.') }
+    if ($Facts.DatabaseChecked -and $Facts.DatabaseReachable) {
+        if (-not $Facts.DatabaseExists)          { $findings.Add("The configured database '$($Facts.DatabaseName)' does not exist.") }
+        elseif (-not $Facts.DatabaseInitialized) { $findings.Add("The configured database '$($Facts.DatabaseName)' has no dts_system_info table.") }
+        elseif (-not (ConvertTo-DeltaSchemaVersion -VersionText $Facts.DatabaseVersion)) { $findings.Add("The database's schema version '$($Facts.DatabaseVersion)' cannot be read as one version.") }
+    }
+    if ($findings.Count -gt 0) {
+        return (& $result 'Incomplete' 'Review')
+    }
+
+    # Complete deployment. Newer than what this installer would deploy?
+    $runtimeCmp = Compare-DeltaLooseVersion -Left $Facts.DeployedVersion -Right $target
+    $schemaCmp  = if ($Facts.LatestVersion) { $null } else { Compare-DeltaLooseVersion -Left $Facts.DatabaseVersion -Right $Facts.BundledSchema }
+    if ($runtimeCmp -eq 1 -or $schemaCmp -eq 1) {
+        if ($runtimeCmp -eq 1) { $findings.Add("The deployed runtime $($Facts.DeployedVersion) is newer than $target, the runtime this installer would deploy.") }
+        if ($schemaCmp -eq 1)  { $findings.Add("The database schema $($Facts.DatabaseVersion) is newer than $($Facts.BundledSchema), the schema this installer's artifact targets.") }
+        return (& $result 'NewerThanInstaller' 'Manage')
+    }
+
+    if ($runtimeCmp -eq -1) { $reasons.Add("runtime $($Facts.DeployedVersion) -> $target") }
+    elseif ($null -eq $runtimeCmp -and -not $target) { $findings.Add('The latest DELTA runtime version could not be determined (GitHub unreachable, nothing bundled) - it is checked again if you update.') }
+    if ($schemaCmp -eq -1) { $reasons.Add("database schema $($Facts.DatabaseVersion) -> $($Facts.BundledSchema)") }
+    $installerCmp = Compare-DeltaLooseVersion -Left $Facts.RegistryVersion -Right $Facts.InstallerVersion
+    if (-not $Facts.RegistryVersion) { $reasons.Add("registration: not registered by any installer -> $($Facts.InstallerVersion)") }
+    elseif ($installerCmp -eq -1) { $reasons.Add("installer $($Facts.RegistryVersion) -> $($Facts.InstallerVersion)") }
+    if (-not $Facts.ServiceInstalled) { $reasons.Add('launch mode: legacy (no Windows service) -> DeltaApp Windows service') }
+
+    if ($reasons.Count -gt 0) {
+        if (-not $Facts.ServiceHealthy -and $Facts.ServiceInstalled) { $findings.Add('The DeltaApp service registration needs repair; the update re-creates it.') }
+        return (& $result 'UpdateAvailable' 'Update')
+    }
+
+    if (-not $Facts.ServiceHealthy) { $findings.Add('The DeltaApp Windows service needs repair - choose M to repair it.') }
+    return (& $result 'Current' 'Manage')
+}
+
+function Show-DeltaInstallationAssessment {
+    param([Parameter(Mandatory)]$Facts, [Parameter(Mandatory)]$Assessment)
+
+    $na = { param($v, $alt) if ($v) { $v } else { $alt } }
+    $stateText = switch ($Assessment.State) {
+        'Fresh'              { 'No DELTA installation found - fresh installation' }
+        'UpdateAvailable'    { 'Existing DELTA installation - update available' }
+        'Current'            { 'Existing DELTA installation - already current' }
+        'NewerThanInstaller' { 'Existing DELTA installation - NEWER than this installer' }
+        'Incomplete'         { 'INCOMPLETE DELTA installation' }
+        'Ambiguous'          { 'AMBIGUOUS DELTA installation' }
+    }
+
+    $fields = [ordered]@{ 'This installer' = $Facts.InstallerVersion }
+    if ($Assessment.State -ne 'Fresh') {
+        $fields['Registration'] = if ($Facts.RegistryPresent) { "installer $(& $na $Facts.RegistryVersion '(no version)'), $(& $na $Facts.RegistryInstallPath '(no path)')" } else { 'not registered' }
+        $fields['Application']  = "$(& $na $Facts.AppRoot '(none)'), runtime $(& $na $Facts.DeployedVersion '(unknown)')"
+        $fields['Configuration'] = if ($Facts.EnvPresent) { if ($Facts.DatabaseUrlValid) { ".env, database $($Facts.DatabaseName)" } else { '.env (no usable DATABASE_URL)' } } else { 'missing' }
+        $fields['Database'] = if (-not $Facts.DatabaseChecked) { 'not checked yet (verified before anything changes)' }
+                              elseif (-not $Facts.DatabaseReachable) { 'not reachable now (verified before anything changes)' }
+                              elseif (-not $Facts.DatabaseExists) { 'missing' }
+                              else { "schema $(& $na $Facts.DatabaseVersion '(none)')" }
+        $fields['Launch mode'] = "$($Assessment.LaunchMode)$(if ($Facts.RuntimeStatus) { ", $($Facts.RuntimeStatus)" })"
+    }
+    $fields['Target runtime'] = if ($Facts.LatestVersion) { "$($Facts.LatestVersion) (latest release$(if ($Facts.BundledVersion -and $Facts.BundledVersion -ne $Facts.LatestVersion) { "; bundled $($Facts.BundledVersion)" }))" }
+                                elseif ($Facts.BundledVersion) { "$($Facts.BundledVersion) (bundled; GitHub not reachable)" }
+                                else { 'unknown (GitHub not reachable, nothing bundled)' }
+    $fields['Target schema'] = if ($Facts.BundledSchema -and -not $Facts.LatestVersion) { $Facts.BundledSchema } else { 'read from the artifact and verified before anything changes' }
+    $fields['State'] = $stateText
+
+    Show-ComponentStatus -Name 'DELTA installation check' -Fields $fields
+    foreach ($line in $Assessment.Findings) { Write-Host "  ! $line" -ForegroundColor Yellow }
+}
+
+function Read-DeltaProposedOperationChoice {
+    <#
+      The one confirmation of the first screen. Returns 'Proceed', 'Menu',
+      'Full' (Review only: the full installer with every choice asked, no
+      approval carried over) or 'Exit'. Y is only accepted when an operation is proposed; Enter
+      means the safe choice (Exit when something would change, the
+      management menu when nothing is proposed). '1' is still accepted for
+      an Update proposal, so an operator (or script) used to the old menu's
+      "1. Update DELTA" lands on the same operation. Bounded like
+      Read-DeltaNodeUpgradeConfirmation: five unusable answers (also what a
+      closed stdin produces) exit without changes.
+    #>
+    param([Parameter(Mandatory)][string]$Proposal)
+
+    $canProceed = $Proposal -in @('Install', 'Update')
+    $canMenu    = $Proposal -ne 'Install'
+    $prompt = switch ($Proposal) {
+        'Install' { 'Proceed with the installation? [Y = install, N = exit without changes]' }
+        'Update'  { 'Proceed? [Y = update, M = other options, N = exit without changes]' }
+        'Review'  { 'Choose: [R = run the full installer, every step asked explicitly; M = management options; N = exit without changes]' }
+        default   { 'Choose: [M = management options, N = exit without changes]' }
+    }
+
+    for ($try = 1; $try -le 5; $try++) {
+        $answer = Read-Host -Prompt $prompt
+        $answer = if ($null -eq $answer) { '' } else { $answer.Trim() }
+        if ($canProceed -and ($answer -in @('Y', 'y') -or ($Proposal -eq 'Update' -and $answer -eq '1'))) { return 'Proceed' }
+        if ($Proposal -eq 'Review' -and $answer -in @('R', 'r')) { return 'Full' }
+        if ($canMenu -and ($answer -in @('M', 'm') -or ($Proposal -notin @('Install', 'Update') -and $answer -eq ''))) { return 'Menu' }
+        if ($answer -in @('N', 'n') -or ($answer -eq '' -and $canProceed)) { return 'Exit' }
+        Write-Host "'$answer' is not a valid choice here." -ForegroundColor Yellow
+    }
+    Write-Host 'No valid answer was given - exiting without changes.'
+    return 'Exit'
+}
+
 function Show-MainMenu {
     <#
+      Installer v1.0.14 first screen: detect, classify, propose, confirm -
+      see the section header above. Returns $true when the full
+      install/update flow should run (an approved Install/Update, or
+      Update/Reinstall chosen from the management menu), $false to exit
+      having changed nothing.
+
+      An approved proposal is recorded ($Script:DeltaApproved*) so the flow
+      does not ask again for what was just confirmed: the detected
+      application directory (Resolve-DeltaAppRoot), the Upgrade lifecycle
+      (Resolve-ExistingDeltaDeployment) and the runtime version that was
+      shown (Update-DeltaRuntimeArtifact). Every later safety gate - the
+      artifact contract, database preflight, backups, DELTA's own stop
+      confirmation - still runs. Paths chosen from the management menu keep
+      their full, unchanged prompts.
+    #>
+    $Script:DeltaApprovedOperation = $null
+    $Script:DeltaApprovedAppRoot = $null
+    $Script:DeltaApprovedRuntimeVersion = $null
+
+    Write-Step 'Checking this machine for an existing DELTA installation (read-only)...'
+    $facts = Get-DeltaInstallationFacts
+    $assessment = Resolve-DeltaInstallationState -Facts $facts
+    Show-DeltaInstallationAssessment -Facts $facts -Assessment $assessment
+
+    Write-Host ''
+    switch ($assessment.Proposal) {
+        'Install' {
+            Write-Host 'Proposed operation: install DELTA'
+            Write-Host ''
+            Write-Host '  - DELTA Application'
+            Write-Host "  - Node.js v$($Script:RequiredNodeVersion) (an existing newer Node.js is kept)"
+            Write-Host "  - PostgreSQL $($Script:RequiredPostgresVersion)"
+            Write-Host "  - PostGIS $($Script:RequiredPostGISVersion)"
+        }
+        'Update' {
+            Write-Host "Proposed operation: update the DELTA installation at $($assessment.AppRoot)"
+            Write-Host ''
+            foreach ($r in $assessment.UpdateReasons) { Write-Host "  - $r" }
+            Write-Host ''
+            Write-Host 'DELTA will be stopped during the update. The database is migrated only if the artifact''s'
+            Write-Host 'verified migration chain requires it, after verified backups of the database and the'
+            Write-Host 'application. Configuration, uploads and logs are preserved.'
+        }
+        'Manage' {
+            Write-Host 'No installation or update is proposed - nothing will be changed unless you choose an option.'
+        }
+        'Review' {
+            Write-Host 'No operation is proposed for an incomplete or ambiguous installation.' -ForegroundColor Yellow
+            Write-Host 'Review the findings above. To proceed, open the management options and choose an'
+            Write-Host 'operation explicitly (for example Reinstall DELTA, which backs up before replacing).'
+        }
+    }
+    Write-Host ''
+
+    $choice = Read-DeltaProposedOperationChoice -Proposal $assessment.Proposal
+    Write-Host ''
+
+    switch ($choice) {
+        'Proceed' {
+            $Script:DeltaApprovedOperation = $assessment.Proposal
+            if ($assessment.Proposal -eq 'Update') {
+                $Script:DeltaApprovedAppRoot = $assessment.AppRoot
+                $Script:DeltaApprovedRuntimeVersion = $assessment.TargetVersion
+            }
+            return $true
+        }
+        'Full' {
+            # Deliberately NO approvals: every prompt - application directory,
+            # lifecycle (with its backups), database choice - is asked.
+            return $true
+        }
+        'Menu' {
+            $menuPath = if ($assessment.AppRoot -and (Test-Path -LiteralPath $assessment.AppRoot -PathType Container)) { $assessment.AppRoot } else { $null }
+            if (-not $menuPath) {
+                Write-Host 'There is no application directory to manage. Re-run setup.ps1 and choose R to run the full'
+                Write-Host 'installer, or remove the stale registration (uninstall.ps1).'
+                return $false
+            }
+            return (Show-DeltaManagementMenu -InstallPath $menuPath)
+        }
+        default {
+            Write-Detail 'No changes were made.'
+            return $false
+        }
+    }
+}
+
+function Show-DeltaManagementMenu {
+    <#
+      Installer v1.0.14: the existing-installation management menu, reached
+      from Show-MainMenu's "M - more options" (and from the post-install
+      reverse-proxy screen). Until v1.0.13 this WAS Show-MainMenu; the text
+      below describes it unchanged.
+
       The first screen shown after the installer banner (Initialize-
       Setup). Also re-entered directly - same function, never a copy -
       by Invoke-DeltaOptionalReverseProxySetup's "Open DELTA Management
@@ -721,23 +1165,9 @@ function Show-MainMenu {
       try/catch - the same convention every other menu-triggered
       failure here already follows.
     #>
-    $existingInstallPath = Get-DeltaInstallPath
+    param([Parameter(Mandatory)][string]$InstallPath)
 
-    if (-not $existingInstallPath) {
-        Write-Host 'No existing DELTA installation was detected.'
-        Write-Host ''
-        Write-Host 'This installer will install:'
-        Write-Host ''
-        Write-Host '  - DELTA Application'
-        Write-Host "  - Node.js v$($Script:RequiredNodeVersion)"
-        Write-Host "  - PostgreSQL $($Script:RequiredPostgresVersion)"
-        Write-Host "  - PostGIS $($Script:RequiredPostGISVersion)"
-        Write-Host ''
-        $choice = Read-Host -Prompt 'Continue? [Y/N]'
-        Write-Host ''
-        return ($choice.Trim() -in @('Y', 'y'))
-    }
-
+    $existingInstallPath = $InstallPath
     $existingEnvPath = Join-Path -Path $existingInstallPath -ChildPath '.env'
 
     # Which repair conditions have already had their turn in THIS menu
@@ -1812,7 +2242,8 @@ function Invoke-DeltaOptionalReverseProxySetup {
                 return
             }
             '3' {
-                if (Show-MainMenu) {
+                $managedPath = Get-DeltaInstallPath
+                if ($managedPath -and (Show-DeltaManagementMenu -InstallPath $managedPath)) {
                     # Update/Reinstall chosen - see this function's header
                     # for why the just-completed install phases are not
                     # re-run from inside the completion screen.
@@ -1862,6 +2293,8 @@ function Show-InstallationSummary {
         [Parameter(Mandatory)][bool]$Activated
     )
 
+    Show-DeltaDeploymentFacts
+
     if ($Script:DeltaIsFreshInstallation) {
         Show-FreshInstallationSummary -DeltaHome $DeltaHome -EnvPath $EnvPath -StartBatPath $StartBatPath -Port $Port -Activated $Activated
     }
@@ -1871,6 +2304,30 @@ function Show-InstallationSummary {
     else {
         Show-UpdateCompletionSummary -DeltaHome $DeltaHome -EnvPath $EnvPath -Port $Port -Activated $Activated
     }
+}
+
+function Show-DeltaDeploymentFacts {
+    <#
+      Installer v1.0.14: the verified facts of this run, the same on every
+      completion screen - what was staged versus what is deployed and
+      running, the schema before and after, and where the backups are.
+      Printed from $Script:DeltaDeploymentState, i.e. only what this run
+      actually observed and verified.
+    #>
+    $state = $Script:DeltaDeploymentState
+    if (-not $state -or -not $state.ArtifactStaged) { return }
+
+    $before = if ($state.DeployedVersionBefore) { $state.DeployedVersionBefore } else { '(none)' }
+    $schemaBefore = if ($state.DatabaseVersionBefore) { $state.DatabaseVersionBefore } else { '(new database)' }
+    $schemaAfter  = if ($state.DatabaseVersionAfter) { $state.DatabaseVersionAfter } else { '(not verified)' }
+
+    Show-ComponentStatus -Name 'Deployment' -Fields ([ordered]@{
+        'Runtime before'  = $before
+        'Runtime now'     = if ($state.Activated) { "$($state.ArtifactVersion) (deployed, running, verified)" } else { "$($state.ArtifactVersion) (deployed, NOT active)" }
+        'Schema'          = "$schemaBefore -> $schemaAfter$(if ($state.Activated) { ' (verified)' })"
+        'Database action' = $state.DatabaseAction
+        'Backups'         = if ($state.BackupDirectory) { $state.BackupDirectory } else { '(none needed)' }
+    })
 }
 
 function Show-FreshInstallationSummary {
@@ -2004,7 +2461,12 @@ function Show-UpdateCompletionSummary {
 
     Show-Section -Title 'Update Complete'
 
-    Write-Host 'DELTA has been updated successfully.'
+    if ($Activated) {
+        Write-Host 'DELTA has been updated successfully.'
+    }
+    else {
+        Write-Host 'The DELTA files were updated, but the new version is NOT active yet (see Runtime below).' -ForegroundColor Yellow
+    }
     Write-Host ''
     Write-Host 'Runtime:'
     if ($Activated) {
@@ -2123,8 +2585,24 @@ function Get-NodeInstaller {
       is normally the project-local .\installers cache (see
       $Script:InstallersDirectory), not a per-run temp folder - the whole
       point is that repeated runs reuse the same download.
+
+      SHA-256 (installer v1.0.14): every path - cache hit, neighbouring
+      copy, fresh download - must match NODE_SHA256 before the file is
+      returned (Test-DeltaNodeInstallerChecksum). A mismatching file is
+      deleted and fetched once more, the same bounded recovery as
+      Get-DeltaWinSwBinary, since a truncated earlier download is the likely
+      cause.
+
+      Unlike before, a failure here does NOT stop setup by itself: it
+      returns $null and sets $Script:NodeInstallerFailure to
+      'ChecksumMismatch' or 'DownloadFailed'. Whether that is fatal is the
+      Node.js policy's decision (Resolve-DeltaNodeRuntimeOutcome) - it is
+      not when a usable Node.js already exists, because a mismatch must
+      block only THAT MSI, never the installation as a whole.
     #>
     param([Parameter(Mandatory)][string]$DestinationDirectory)
+
+    $Script:NodeInstallerFailure = $null
 
     if (-not (Test-Path -Path $DestinationDirectory)) {
         New-Item -Path $DestinationDirectory -ItemType Directory -Force | Out-Null
@@ -2132,40 +2610,77 @@ function Get-NodeInstaller {
 
     $installerPath = Join-Path -Path $DestinationDirectory -ChildPath $Script:InstallerConfig.NODE_INSTALLER
 
-    if (Test-Path -Path $installerPath) {
-        Write-Step 'Using cached Node.js installer...'
-        Write-Detail "Cache: $installerPath"
-        return $installerPath
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if (Test-Path -Path $installerPath) {
+            Write-Step 'Using cached Node.js installer...'
+            Write-Detail "Cache: $installerPath"
+        }
+        else {
+            # Before paying for the download: an identical copy may already
+            # sit in a neighbouring installer directory's own cache
+            # (Copy-DeltaReusableInstaller, lib\DeltaInstaller.Common.ps1).
+            # Exact filename only, and the copy must pass the same SHA-256
+            # check before it is accepted, so the pinned file is still the
+            # only one that can be installed.
+            $reusedPath = Copy-DeltaReusableInstaller -FileName $Script:InstallerConfig.NODE_INSTALLER -DestinationDirectory $DestinationDirectory -Validate {
+                param($CandidatePath)
+                Test-DeltaNodeInstallerChecksum -Path $CandidatePath
+            }
+
+            if (-not $reusedPath) {
+                Write-Step "Downloading Node.js v$($Script:RequiredNodeVersion) installer..."
+                Write-Detail "Source: $($Script:NodeDownloadUrl)"
+                Write-Detail "Target: $installerPath"
+
+                try {
+                    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                    Invoke-WebRequest -Uri $Script:NodeDownloadUrl -OutFile $installerPath -UseBasicParsing
+                }
+                catch {
+                    Write-Detail "Failed to download the Node.js installer from $($Script:NodeDownloadUrl): $($_.Exception.Message)"
+                    $Script:NodeInstallerFailure = 'DownloadFailed'
+                    return $null
+                }
+
+                if (-not (Test-Path -Path $installerPath) -or (Get-Item -Path $installerPath).Length -eq 0) {
+                    Write-Detail "Download reported success but the installer file is missing or empty: $installerPath"
+                    $Script:NodeInstallerFailure = 'DownloadFailed'
+                    return $null
+                }
+
+                Write-Success '    Download complete.'
+            }
+        }
+
+        if (Test-DeltaNodeInstallerChecksum -Path $installerPath) {
+            Write-Success '    Node.js installer SHA-256 verified.'
+            return $installerPath
+        }
+
+        $actualSha256 = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        Write-Detail 'Node.js installer FAILED SHA-256 verification - it will not be run.'
+        Write-Detail "Expected: $($Script:NodeInstallerSha256.ToUpperInvariant())"
+        Write-Detail "Actual:   $actualSha256"
+        Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+        if ($attempt -lt 2) {
+            Write-Detail 'Discarded the mismatching file; fetching it once more...'
+        }
     }
 
-    # Before paying for the download: an identical copy may already sit in a
-    # neighbouring installer directory's own cache (Copy-DeltaReusableInstaller,
-    # lib\DeltaInstaller.Common.ps1). Exact filename only, so the pinned
-    # version is still the only one that can be installed. $null means there
-    # was nothing to reuse, and the original download below runs unchanged.
-    $reusedPath = Copy-DeltaReusableInstaller -FileName $Script:InstallerConfig.NODE_INSTALLER -DestinationDirectory $DestinationDirectory
-    if ($reusedPath) {
-        return $reusedPath
-    }
+    Write-Detail "File: $installerPath (deleted). Source: $($Script:NodeDownloadUrl)"
+    Write-Detail 'Check for a proxy or antivirus rewriting downloads, or place a verified copy of the official MSI in the installers cache.'
+    $Script:NodeInstallerFailure = 'ChecksumMismatch'
+    return $null
+}
 
-    Write-Step "Downloading Node.js v$($Script:RequiredNodeVersion) installer..."
-    Write-Detail "Source: $($Script:NodeDownloadUrl)"
-    Write-Detail "Target: $installerPath"
-
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $Script:NodeDownloadUrl -OutFile $installerPath -UseBasicParsing
-    }
-    catch {
-        Stop-Setup "Failed to download the Node.js installer from $($Script:NodeDownloadUrl): $($_.Exception.Message)"
-    }
-
-    if (-not (Test-Path -Path $installerPath) -or (Get-Item -Path $installerPath).Length -eq 0) {
-        Stop-Setup "Download reported success but the installer file is missing or empty: $installerPath"
-    }
-
-    Write-Success '    Download complete.'
-    return $installerPath
+function Test-DeltaNodeInstallerChecksum {
+    <#
+      $true when $Path matches NODE_SHA256 (.env.installer). A thin,
+      separately named wrapper so tests that exercise only the caching/
+      reuse mechanics of Get-NodeInstaller can stub the digest out.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    return (Test-DeltaFileSha256 -Path $Path -ExpectedSha256 $Script:NodeInstallerSha256)
 }
 
 # ---------------------------------------------------------------------------
@@ -2221,51 +2736,266 @@ function Install-NodeMsi {
 # Phase 1 entry point
 # ---------------------------------------------------------------------------
 
-function Install-NodeJs {
+function Get-DeltaNodeRuntimeState {
     <#
-      Phase 1 of the DELTA installer. Idempotent: if the exact required
-      version is already installed, this returns immediately without
-      downloading or installing anything.
+      Detection + classification in one call, used identically by all three
+      Node.js gates (the up-front decision, the retry usability test, and
+      the post-install validation): resolve node.exe the same way
+      (Find-NodeExecutable, after an optional PATH refresh), read its
+      version the same way (Get-InstalledNodeVersion), and classify it with
+      the same pure policy (Get-DeltaNodeRuntimeAssessment). Returns the
+      assessment with a NodePath property added.
+    #>
+    param([switch]$RefreshPath)
+
+    if ($RefreshPath) {
+        Update-SessionEnvironmentPath
+    }
+    $nodePath = Find-NodeExecutable
+    $rawVersion = if ($nodePath) { Get-InstalledNodeVersion -NodeExecutablePath $nodePath } else { $null }
+    $assessment = Get-DeltaNodeRuntimeAssessment -BaselineVersion $Script:RequiredNodeVersion -NodeFound ([bool]$nodePath) -DetectedVersion $rawVersion
+    $assessment | Add-Member -NotePropertyName NodePath -NotePropertyValue $nodePath -Force
+    return $assessment
+}
+
+function Read-DeltaNodeUpgradeConfirmation {
+    <#
+      Explicit Y/N - deliberately NO default, unlike every other prompt in
+      this installer (Read-DeltaYesNoConfirmation treats Enter as No). A
+      bare Enter must neither silently replace the Node.js runtime a
+      production server is using nor silently wave through a runtime that
+      is missing security fixes, so the operator has to choose. Never
+      persisted: an operator who declines is asked again on the next run.
+
+      Bounded: after five unusable answers (which is also what a
+      redirected/closed stdin produces) the upgrade is treated as DECLINED
+      - the choice that changes nothing on this machine - and that is said
+      out loud.
+    #>
+    param([Parameter(Mandatory)]$Assessment)
+
+    Write-Host ''
+    Write-Host ('-' * $Script:BannerWidth)
+    Write-Host ''
+    Write-Host "Upgrade Node.js v$($Assessment.Detected.Text) to v$($Assessment.Baseline.Text) now?"
+    Write-Host ''
+    Write-Host '  Y - install the Node.js baseline (verified MSI, in-place upgrade).'
+    Write-Host '  N - keep the current Node.js and continue the installation.'
+    Write-Host ''
+    Write-Host 'Security advisories: https://nodejs.org/en/blog/vulnerability'
+    Write-Host ''
+
+    for ($try = 1; $try -le 5; $try++) {
+        $choice = Read-Host -Prompt 'Upgrade Node.js? [y/n]'
+        $choice = if ($null -eq $choice) { '' } else { $choice.Trim() }
+        if ($choice -in @('Y', 'y')) { $answer = $true;  break }
+        if ($choice -in @('N', 'n')) { $answer = $false; break }
+        Write-Host 'Please answer Y or N.'
+        $answer = $null
+    }
+
+    if ($null -eq $answer) {
+        Write-Host ''
+        Write-Host 'No valid answer was given - treating the upgrade as declined (nothing is changed).'
+        $answer = $false
+    }
+
+    Write-Host ''
+    Write-Host ('-' * $Script:BannerWidth)
+    return $answer
+}
+
+function Show-DeltaNodeWarnings {
+    param([AllowNull()][string[]]$Warnings)
+    foreach ($warning in @($Warnings | Where-Object { $_ })) {
+        Write-Host "WARNING: $warning" -ForegroundColor Yellow
+    }
+}
+
+function Resolve-NodeJsRuntimePlan {
+    <#
+      Phase 1, part 1 - the Node.js DECISION, made before anything is
+      stopped or changed (setup.ps1's orchestration calls this ahead of
+      Suspend-DeltaRuntimeForDeployment). Detects and classifies the
+      existing runtime (gate 1), asks about an upgrade when the policy says
+      to, and - when an install will happen - obtains and SHA-256-verifies
+      the MSI up front. If the run cannot end with a usable Node.js (none
+      present and no verified installer), it stops HERE, while a running
+      DELTA is still running.
+
+      Stores the plan in $Script:NodeRuntimePlan for Install-NodeJs:
+        Before         the gate-1 assessment
+        InstallerPath  verified MSI path, or $null when nothing will be run
+        PreResult      NotAttempted | Declined | ChecksumMismatch |
+                       DownloadFailed (why no MSI will run)
     #>
 
     Show-Section -Title 'Phase 1 - Node.js'
     Write-Step 'Checking for an existing Node.js installation...'
-    $nodePath = Find-NodeExecutable
+    $before = Get-DeltaNodeRuntimeState
 
-    if ($nodePath) {
-        $installedVersion = Get-InstalledNodeVersion -NodeExecutablePath $nodePath
+    $plan = [ordered]@{
+        Before        = $before
+        InstallerPath = $null
+        PreResult     = 'NotAttempted'
+    }
 
-        if ($installedVersion -eq $Script:RequiredNodeVersion) {
+    $installedText = if ($before.Detected) { "v$($before.Detected.Text)" } elseif ($before.NodePath) { '(unreadable version)' } else { '(not installed)' }
+    $baselineText  = "v$($before.Baseline.Text)"
+
+    switch ($before.Action) {
+        'Keep' {
+            $statusText = switch ($before.Classification) {
+                'Current'    { 'Already installed (matches the security baseline)' }
+                'Newer'      { 'Newer than the security baseline - kept' }
+                'NewerMajor' { 'Newer major version - kept (not validated)' }
+            }
             Show-ComponentStatus -Name 'Node.js' -Fields ([ordered]@{
-                'Version' = "v$installedVersion"
-                'Status'  = 'Already installed'
-            }) -Message @('Skipping installation.')
-            return
+                'Installed' = $installedText
+                'Baseline'  = $baselineText
+                'Status'    = $statusText
+            }) -Message @('Skipping installation - this installer never downgrades Node.js.')
+            Show-DeltaNodeWarnings -Warnings $before.Warnings
         }
 
-        Show-ComponentStatus -Name 'Node.js' -Fields ([ordered]@{
-            'Installed' = $(if ($installedVersion) { "v$installedVersion" } else { '(unknown version)' })
-            'Required'  = "v$($Script:RequiredNodeVersion)"
-        }) -Message @('Updating installation...')
-    }
-    else {
-        Write-Detail 'Node.js was not found on this system.'
+        'OfferUpgrade' {
+            Show-ComponentStatus -Name 'Node.js' -Fields ([ordered]@{
+                'Installed' = $installedText
+                'Baseline'  = $baselineText
+                'Status'    = 'Older than the recommended security baseline'
+            })
+            Write-Host ''
+            Show-DeltaNodeWarnings -Warnings $before.Warnings
+            if (Read-DeltaNodeUpgradeConfirmation -Assessment $before) {
+                Write-Host ''
+                $plan.InstallerPath = Get-NodeInstaller -DestinationDirectory $Script:InstallersDirectory
+                if (-not $plan.InstallerPath) {
+                    $plan.PreResult = $Script:NodeInstallerFailure
+                }
+            }
+            else {
+                $plan.PreResult = 'Declined'
+            }
+        }
+
+        'Install' {
+            if ($before.Classification -eq 'Unusable') {
+                Show-ComponentStatus -Name 'Node.js' -Fields ([ordered]@{
+                    'Found'    = $before.NodePath
+                    'Baseline' = $baselineText
+                    'Status'   = 'Not usable'
+                }) -Message @("Installing Node.js $baselineText...")
+                Show-DeltaNodeWarnings -Warnings $before.Warnings
+            }
+            else {
+                Write-Detail 'Node.js was not found on this system.'
+            }
+            Write-Host ''
+            $plan.InstallerPath = Get-NodeInstaller -DestinationDirectory $Script:InstallersDirectory
+            if (-not $plan.InstallerPath) {
+                $plan.PreResult = $Script:NodeInstallerFailure
+            }
+        }
     }
 
-    Write-Host ''
-    $installerPath = Get-NodeInstaller -DestinationDirectory $Script:InstallersDirectory
+    $Script:NodeRuntimePlan = [pscustomobject]$plan
+
+    # No MSI will run: the outcome is already known, so a run that cannot
+    # end with a usable Node.js stops now - before DELTA is suspended.
+    if (-not $plan.InstallerPath) {
+        $outcome = Resolve-DeltaNodeRuntimeOutcome -Before $before -After $before -InstallResult $plan.PreResult
+        if (-not $outcome.Continue) {
+            Stop-DeltaNodeSetup -Outcome $outcome -Before $before -After $before
+        }
+        if ($plan.PreResult -ne 'NotAttempted') {
+            Write-Host ''
+            Show-DeltaNodeWarnings -Warnings ($outcome.Warnings | Where-Object { $before.Warnings -notcontains $_ })
+        }
+    }
+}
+
+function Stop-DeltaNodeSetup {
+    <#
+      The one place a Node.js problem becomes fatal: only when
+      Resolve-DeltaNodeRuntimeOutcome says no usable runtime exists. Puts
+      the actionable facts in the message - what was found before and
+      after, where the MSI logs are, and what to do next.
+    #>
+    param(
+        [Parameter(Mandatory)]$Outcome,
+        [Parameter(Mandatory)]$Before,
+        [Parameter(Mandatory)]$After
+    )
+
+    $describe = {
+        param($a)
+        if ($a.Detected) { "v$($a.Detected.Text) at $($a.NodePath)" }
+        elseif ($a.NodePath) { "$($a.NodePath) (no readable version from 'node -v')" }
+        else { 'no node.exe found (PATH, HKLM\SOFTWARE\Node.js, Program Files)' }
+    }
+
+    $logs = "$(Join-Path -Path $Script:WorkingDirectory -ChildPath 'node-install.log'), $(Join-Path -Path $Script:WorkingDirectory -ChildPath 'node-install-attempt2.log')"
+    Stop-Setup @"
+$($Outcome.Message)
+
+Before : $(& $describe $Before)
+Now    : $(& $describe $After)
+Logs   : $logs
+Wanted : Node.js v$($After.Baseline.Text) (or any newer version)
+
+Next steps: install Node.js v$($After.Baseline.Text) from https://nodejs.org/dist/v$($After.Baseline.Text)/ (or repair the existing installation), confirm 'node -v' works in a new elevated PowerShell, then re-run setup.ps1.
+"@
+}
+
+function Install-NodeJs {
+    <#
+      Phase 1, part 2 - carries out the plan Resolve-NodeJsRuntimePlan made
+      (Suspend-DeltaRuntimeForDeployment has run in between, so the MSI
+      never replaces a node.exe a running DELTA service holds open).
+
+      Idempotent: with nothing to install it only re-validates. Never
+      downgrades (the plan never schedules the MSI over an equal or newer
+      runtime). Whether a failure is fatal is decided by
+      Resolve-DeltaNodeRuntimeOutcome on the RE-DETECTED runtime (gate 3):
+      a failed upgrade with the old runtime still usable continues with a
+      warning, and is never reported as an upgrade.
+    #>
+
+    $plan = $Script:NodeRuntimePlan
+    if (-not $plan) {
+        # Defensive: every caller runs the plan first. Running it here
+        # keeps this function correct on its own as well.
+        Resolve-NodeJsRuntimePlan
+        $plan = $Script:NodeRuntimePlan
+    }
+    $before = $plan.Before
+
+    if (-not $plan.InstallerPath) {
+        $after = Get-DeltaNodeRuntimeState
+        $outcome = Resolve-DeltaNodeRuntimeOutcome -Before $before -After $after -InstallResult $plan.PreResult
+        if (-not $outcome.Continue) {
+            Stop-DeltaNodeSetup -Outcome $outcome -Before $before -After $after
+        }
+        Write-Host ''
+        Write-Step "Node.js: $($outcome.Message)"
+        return
+    }
+
+    Show-Section -Title 'Phase 1 - Node.js (installing)'
 
     # Pre-install snapshot for the bounded-retry cleanup safety rules
     # below: retry cleanup may only ever remove artifacts the CURRENT
     # failed attempt created, never anything that existed before this
-    # setup run - $nodePath (the detection result above) distinguishes
+    # setup run - $before.NodePath (the gate-1 detection) distinguishes
     # the two, and the directory check catches a pre-existing (even
     # broken/partial) install tree the detection didn't count as usable.
-    $nodeExistedBeforeSetup = [bool]$nodePath
+    $installerPath = $plan.InstallerPath
+    $nodeExistedBeforeSetup = [bool]$before.NodePath
     $nodeInstallDirectory = Join-Path -Path $env:ProgramFiles -ChildPath 'nodejs'
     $nodeInstallDirExistedBeforeSetup = Test-Path -LiteralPath $nodeInstallDirectory
 
-    Invoke-DeltaComponentInstallWithRetry -ComponentName 'Node.js' `
+    $installed = [bool](@(Invoke-DeltaComponentInstallWithRetry -ComponentName 'Node.js' `
+        -ReturnFailure `
         -SuccessExitCodes @(0, 3010) `
         -FailureLogHint "Logs: $(Join-Path -Path $Script:WorkingDirectory -ChildPath 'node-install.log') (attempt 1), $(Join-Path -Path $Script:WorkingDirectory -ChildPath 'node-install-attempt2.log') (attempt 2)." `
         -InstallAction {
@@ -2273,13 +3003,11 @@ function Install-NodeJs {
             Install-NodeMsi -InstallerPath $installerPath -Attempt $Attempt
         } `
         -TestComponentUsable {
-            # Same detection/validation the phase already uses: an MSI
-            # exit code is not trusted in either direction - only a
-            # resolvable node.exe reporting the exact required version
-            # counts as installed.
-            Update-SessionEnvironmentPath
-            $nodePathNow = Find-NodeExecutable
-            return [bool]($nodePathNow -and ((Get-InstalledNodeVersion -NodeExecutablePath $nodePathNow) -eq $Script:RequiredNodeVersion))
+            # Gate 2 - same detection and policy as gates 1 and 3. An MSI
+            # exit code is not trusted in either direction: only a
+            # resolvable node.exe at or above the baseline counts as
+            # installed. The OLD runtime still answering is not success.
+            return [bool](Get-DeltaNodeRuntimeState -RefreshPath).MeetsBaseline
         } `
         -CleanupAction {
             if ($nodeExistedBeforeSetup -or $nodeInstallDirExistedBeforeSetup) {
@@ -2303,38 +3031,44 @@ function Install-NodeJs {
             else {
                 Write-Detail 'No partial Node.js artifacts found to clean up (a failed MSI install rolls itself back).'
             }
-        }
+        }) | Select-Object -Last 1)
 
     Write-Step 'Refreshing environment variables for this session...'
-    Update-SessionEnvironmentPath
+    Write-Step 'Validating Node.js...'
 
-    Write-Step 'Validating installation...'
-    $confirmedNodePath = Find-NodeExecutable
-    if (-not $confirmedNodePath) {
-        Stop-Setup 'Node.js installation appeared to succeed, but node.exe could not be located afterward.'
+    # Gate 3 - re-detect and let the policy decide. Never claims an
+    # upgrade the re-detected version does not show.
+    $after = Get-DeltaNodeRuntimeState -RefreshPath
+    $installResult = if ($installed) { 'Succeeded' } else { 'Failed' }
+    $outcome = Resolve-DeltaNodeRuntimeOutcome -Before $before -After $after -InstallResult $installResult
+    if (-not $outcome.Continue) {
+        Stop-DeltaNodeSetup -Outcome $outcome -Before $before -After $after
     }
 
-    $finalVersion = Get-InstalledNodeVersion -NodeExecutablePath $confirmedNodePath
-    if ($finalVersion -ne $Script:RequiredNodeVersion) {
-        Stop-Setup "Version mismatch after installation. Expected v$($Script:RequiredNodeVersion) but found $(if ($finalVersion) { "v$finalVersion" } else { 'no reported version' })."
-    }
-
-    $npmVersion = $null
-    try {
-        $npmVersion = & npm '-v' 2>$null
-    }
-    catch {
+    if ($outcome.Status -in @('Installed', 'Upgraded')) {
         $npmVersion = $null
-    }
-    if (-not $npmVersion) {
-        Stop-Setup 'Node.js installation succeeded, but npm was not found afterward.'
+        try {
+            $npmVersion = & npm '-v' 2>$null
+        }
+        catch {
+            $npmVersion = $null
+        }
+        if (-not $npmVersion) {
+            Stop-Setup "Node.js v$($after.Detected.Text) is installed at $($after.NodePath), but npm was not found afterward. Repair the Node.js installation (it ships npm), open a new elevated PowerShell, and re-run setup.ps1."
+        }
+
+        Write-Host ''
+        Show-Success $outcome.Message
+        Write-Host ''
+        Write-Host "Node : v$($after.Detected.Text)"
+        Write-Host "npm  : $(($npmVersion | Select-Object -First 1).ToString().Trim())"
+        Show-DeltaNodeWarnings -Warnings $outcome.Warnings
+        return
     }
 
     Write-Host ''
-    Show-Success 'Node.js successfully installed.'
-    Write-Host ''
-    Write-Host "Node : v$finalVersion"
-    Write-Host "npm  : $(($npmVersion | Select-Object -First 1).ToString().Trim())"
+    Show-DeltaNodeWarnings -Warnings $outcome.Warnings
+    Write-Step "Node.js: $($outcome.Message)"
 }
 
 # ---------------------------------------------------------------------------
@@ -3600,6 +4334,10 @@ function Install-DeltaRuntime {
 
     Write-Step "Deploying DELTA runtime to $($Script:DeltaRuntimeRoot)..."
 
+    # From the first file copied on, the deployment counts as changed for
+    # recovery purposes (Invoke-DeltaFailureRecovery), partial copy included.
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.FilesReplaced = $true }
+
     # dts_shared_binary ships its own .env (application code's local-dev
     # example, not this installer's deployment config) - Copy-Item -Force
     # below would otherwise silently overwrite an operator's real,
@@ -4095,16 +4833,44 @@ function Invoke-DeltaDatabaseUpgrade {
         Stop-Setup "upgrade_database.ps1 not found at $upgradeScriptPath."
     }
 
+    # Installer v1.0.14: the plan Resolve-DeltaDatabasePlan verified before
+    # any file was replaced is handed over, so upgrade_database.ps1 refuses
+    # rather than re-deciding if the database or the deployed artifact no
+    # longer matches it. After a fresh initialization the database is
+    # expected at the target already.
+    $expectedFrom   = if ($FollowingInitialization) { $Script:DeltaArtifactContract.TargetSchemaVersion } else { $Script:DeltaDatabasePlan.FromVersion }
+    $expectedTarget = $Script:DeltaArtifactContract.TargetSchemaVersion
+    $willMigrate    = (-not $FollowingInitialization) -and $Script:DeltaDatabasePlan.Action -eq 'Migrate'
+
+    if ($willMigrate -and $Script:DeltaDeploymentState) {
+        $Script:DeltaDeploymentState.DatabaseMutationStarted = $true
+    }
+
     & $upgradeScriptPath `
         -PostgresHost $Script:PostgresHost `
         -Port $Script:PostgresPort `
         -Username $Script:PostgresSuperuser `
         -Password $SuperuserPassword `
         -DatabaseName $DatabaseName `
-        -AppRoot $Script:DeltaRuntimeRoot
+        -AppRoot $Script:DeltaRuntimeRoot `
+        -ExpectedFromVersion $expectedFrom `
+        -ExpectedTargetVersion $expectedTarget
+    $upgradeExitCode = $LASTEXITCODE
 
-    if ($LASTEXITCODE -ne 0) {
-        Stop-Setup "Database migration check failed (upgrade_database.ps1 exited with code $LASTEXITCODE). See its output above for details. Setup is stopping before runtime activation and registry registration."
+    # Re-read the database whatever happened: recovery decisions depend on
+    # whether it actually changed, never on an exit code alone.
+    if ($Script:DeltaDeploymentState) {
+        $connection = New-DeltaPgConnection -BinDirectory (Get-PostgresBinDirectory) -PostgresHost $Script:PostgresHost `
+            -Port $Script:PostgresPort -Username $Script:PostgresSuperuser -Password $SuperuserPassword
+        $afterState = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $DatabaseName
+        $Script:DeltaDeploymentState.DatabaseVersionAfter = $afterState.Version
+        if ($willMigrate) {
+            $Script:DeltaDeploymentState.DatabaseChanged = (-not $afterState.Reachable) -or ($afterState.Version -ne $Script:DeltaDatabasePlan.FromVersion)
+        }
+    }
+
+    if ($upgradeExitCode -ne 0) {
+        Stop-Setup "Database migration check failed (upgrade_database.ps1 exited with code $upgradeExitCode). See its output above for details. Setup is stopping before runtime activation and registry registration."
     }
 
     if ($FollowingInitialization) {
@@ -4113,57 +4879,6 @@ function Invoke-DeltaDatabaseUpgrade {
     else {
         Write-Success '    DELTA database migration check complete.'
     }
-}
-
-function Complete-DatabaseSetupForExistingPostgres {
-    <#
-      The reuse-aware counterpart to Complete-DatabaseSetup's original
-      "always create fresh" flow - only reached when Install-PostgreSql
-      recorded $Script:PostgresReuseMode. Design goal from this feature's
-      spec: C:\DELTA\.env is always regenerated with the final connection
-      information no matter which branch runs below, so that line runs
-      once, after the if/else, rather than being duplicated in each branch.
-
-      Canonical database flow (see also Complete-DatabaseSetup's fresh-
-      PostgreSQL branch): initialization and the migration check are two
-      separate responsibilities that always run together, never one
-      without the other, and neither one is ever gated behind an
-      operator prompt here.
-        - No DELTA database yet -> Init, then Upgrade (Upgrade will find
-          the freshly seeded schema already at the latest version and
-          confirm that, not silently no-op). This is a fresh install of
-          the database, with zero prompts.
-        - An existing DELTA database -> Upgrade unconditionally. There
-          is deliberately no recreate/drop option here at all -
-          destructive database maintenance is out of scope for the
-          normal install/update path entirely (not merely defaulted-off
-          or reworded as a confirmation); if it's ever needed again it
-          belongs in a separate, dedicated maintenance operation, never
-          inside this function. An unattended update therefore never
-          blocks on a console prompt it can't answer.
-    #>
-    param(
-        [Parameter(Mandatory)][string]$DatabaseName,
-        [Parameter(Mandatory)][SecureString]$SuperuserPassword
-    )
-
-    Write-Step "Checking whether database '$DatabaseName' already exists..."
-    $exists = Test-DeltaDatabaseExists -PostgresHost $Script:PostgresHost -Port $Script:PostgresPort `
-        -Username $Script:PostgresSuperuser -DatabaseName $DatabaseName -SuperuserPassword $SuperuserPassword
-
-    if (-not $exists) {
-        Write-Detail "Database '$DatabaseName' does not exist yet on this PostgreSQL instance."
-        Invoke-DeltaDatabaseInit -DatabaseName $DatabaseName -SuperuserPassword $SuperuserPassword
-        Invoke-DeltaDatabaseUpgrade -DatabaseName $DatabaseName -SuperuserPassword $SuperuserPassword -FollowingInitialization
-    }
-    else {
-        Write-Detail "Database '$DatabaseName' already exists - checking its migration status."
-        Invoke-DeltaDatabaseUpgrade -DatabaseName $DatabaseName -SuperuserPassword $SuperuserPassword
-    }
-
-    $databaseUrl = New-DatabaseUrl -PostgresHost $Script:PostgresHost -Port $Script:PostgresPort `
-        -Username $Script:PostgresSuperuser -Password $SuperuserPassword -DatabaseName $DatabaseName
-    New-DeltaEnvironmentFile -DatabaseUrl $databaseUrl -ForceRegenerateFromTemplate:($Script:DeltaDeploymentLifecycle -eq 'Recreate')
 }
 
 function Read-DeltaExistingDatabaseChoice {
@@ -4212,8 +4927,10 @@ function Confirm-DeltaDatabaseRecreate {
       choice above - the same typed-YES bar as Confirm-DeltaFreshInstallation,
       since this is exactly as destructive: unlike
       Backup-ExistingDeltaDeployment's rename-not-delete guarantee for
-      the application directory, there is no equivalent safety net here
-      - the database is dropped, not backed up first.
+      the application directory, the database itself is dropped. Since
+      installer v1.0.14 a verified pg_dump backup is taken before the drop
+      (New-DeltaDeploymentBackup), and setup stops if that backup fails -
+      but the drop is still the operator's explicit, typed decision.
     #>
     param([Parameter(Mandatory)][string]$DatabaseName)
 
@@ -4277,113 +4994,82 @@ function Remove-DeltaDatabase {
 
 function Complete-DatabaseSetup {
     <#
-      The "ask for DELTA database name -> generate .env -> invoke
-      init_db.ps1 -> invoke upgrade_database.ps1" stage of the target
-      installation flow. Owns none of the actual database logic itself -
-      init_db.ps1/upgrade_database.ps1 do, invoked as sibling scripts
-      rather than duplicated here. Reuses the PostgreSQL host/port/
-      username/password Phase 2A already resolved; the DELTA database
-      name is the only new value asked for.
+      The database stage of the installation flow - CARRIES OUT the
+      decision Resolve-DeltaDatabasePlan made (installer v1.0.14), and owns
+      no decision of its own any more. Up to v1.0.13 the database name
+      prompt, the existing-database choice and the migration gate all ran
+      here, AFTER Install-DeltaRuntime had already replaced the application
+      files, so a database the installer could not handle was only
+      discovered once the deployment had changed. Those decisions now run
+      before deployment; this function only executes them:
 
-      Branches on $Script:PostgresReuseMode (set by Install-PostgreSql):
-      a reused instance might already have a DELTA database, which is
-      what Complete-DatabaseSetupForExistingPostgres exists to handle -
-      by running the migration check unconditionally against it, never
-      by prompting. The non-reuse branch below used to assume a fresh
-      PostgreSQL install provably has no DELTA database yet and called
-      createdb.exe unconditionally on that assumption - but that
-      assumption doesn't actually hold for every path that can leave
-      $Script:PostgresReuseMode at its default $false (e.g. an operator
-      choosing to install a fresh PostgreSQL instance alongside a
-      same-major-version one already installed, or a partially completed
-      earlier run), so this branch now checks Test-DeltaDatabaseExists
-      itself before ever calling Invoke-DeltaDatabaseInit, and routes to
-      Read-DeltaExistingDatabaseChoice when the database is already
-      there instead of walking straight into createdb.exe's own
-      "database already exists" error.
+        Initialize  no database yet -> init_db.ps1, then the migration
+                    check confirms it at the artifact's schema
+        Upgrade     an existing database -> upgrade_database.ps1 migrates
+                    it along the verified plan, or confirms it current
+        Recreate    the operator confirmed dropping it (typed YES), and a
+                    verified backup was taken first -> drop, then Initialize
+        Keep        left unchanged - only ever allowed when it is already
+                    at the artifact's schema
 
-      Upgrade reuse: once Get-DeltaUpgradeDatabaseUrlComponents (Upgrade
-      lifecycle only, never Fresh Installation - see that function's own
-      header) has successfully parsed a database name out of the
-      existing .env's DATABASE_URL, that name is treated as
-      authoritative, not merely a suggested default - the whole point of
-      Phase 2A already having parsed, authenticated, and accepted that
-      same DATABASE_URL is that there is no remaining decision left for
-      an operator to make here. The database name is used directly, with
-      only an informational Write-Detail (no Read-DeltaDatabaseName
-      call, no prompt, no confirmation) - unlike every other
-      prompt-with-a-suggested-default in this script, this one specific
-      value has already been established with certainty earlier in the
-      same run. A Fresh Installation never has an existing .env to parse
-      one out of, so Read-DeltaDatabaseName's interactive prompt remains
-      completely unchanged for that case.
+      The deployed artifact is re-checked against the staged one first
+      (Assert-DeltaDeployedArtifactMatchesStaged): the migration runs from
+      the deployed copy of the SQL, which must be the copy that was
+      verified.
+
+      init_db.ps1/upgrade_database.ps1 still own all database logic; the
+      .env is still regenerated with the final connection information on
+      every path, after the database work (so a failed migration leaves the
+      previous .env untouched).
     #>
     Show-Section -Title 'DELTA Database Setup'
 
-    $existingUrlComponents = Get-DeltaUpgradeDatabaseUrlComponents
-
-    if ($existingUrlComponents) {
-        Write-Host 'Existing DELTA database:'
-        Write-Detail $existingUrlComponents.DatabaseName
-        Write-Host ''
-        Write-Detail 'Using database from the existing DELTA configuration.'
-        $deltaDatabaseName = $existingUrlComponents.DatabaseName
-    }
-    else {
-        $deltaDatabaseName = Read-DeltaDatabaseName -DefaultName $Script:DefaultDeltaDatabaseName
+    if (-not $Script:DeltaDatabasePlan) {
+        # Defensive: the orchestration always resolves the plan before
+        # Install-DeltaRuntime. Resolving it here keeps this correct alone.
+        Resolve-DeltaDatabasePlan
     }
 
+    Assert-DeltaDeployedArtifactMatchesStaged
+
+    $deltaDatabaseName = $Script:DeltaDatabaseName
     $superuserPassword = Get-CachedPostgresSuperuserPassword
 
-    if ($Script:PostgresReuseMode) {
-        Complete-DatabaseSetupForExistingPostgres -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
-        return
-    }
+    Write-Host 'DELTA database:'
+    Write-Detail $deltaDatabaseName
+    Write-Host ''
 
-    Write-Step "Checking whether database '$deltaDatabaseName' already exists..."
-    $exists = Test-DeltaDatabaseExists -PostgresHost $Script:PostgresHost -Port $Script:PostgresPort `
-        -Username $Script:PostgresSuperuser -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
-
-    $skipInitAndUpgrade = $false
-
-    if ($exists) {
-        $decision = Read-DeltaExistingDatabaseChoice -DatabaseName $deltaDatabaseName
-
-        switch ($decision) {
-            'Upgrade' {
-                Invoke-DeltaDatabaseUpgrade -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
-                $skipInitAndUpgrade = $true
+    switch ($Script:DeltaDatabaseDecision) {
+        'Initialize' {
+            Invoke-DeltaDatabaseInit -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
+            if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.DatabaseCreated = $true }
+            Invoke-DeltaDatabaseUpgrade -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword -FollowingInitialization
+        }
+        'Upgrade' {
+            Invoke-DeltaDatabaseUpgrade -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
+        }
+        'Recreate' {
+            if ($Script:DeltaDeploymentState) {
+                $Script:DeltaDeploymentState.DatabaseMutationStarted = $true
+                $Script:DeltaDeploymentState.DatabaseChanged = $true
             }
-            'Recreate' {
-                if (-not (Confirm-DeltaDatabaseRecreate -DatabaseName $deltaDatabaseName)) {
-                    Stop-Setup 'Database recreation canceled by user.'
-                }
-                Remove-DeltaDatabase -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
-                # Falls straight through to the same Init-then-Upgrade path
-                # below already used for a genuinely new database - the
-                # database no longer exists at this point, so that path is
-                # correct unchanged, not a separate pipeline of its own.
-            }
-            'Keep' {
-                Write-Detail "Skipping initialization and migration - database '$deltaDatabaseName' left unchanged, as requested."
-                $skipInitAndUpgrade = $true
-            }
-            'Cancel' {
-                Stop-Setup 'Installation canceled by user.'
-            }
+            Remove-DeltaDatabase -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
+            Invoke-DeltaDatabaseInit -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
+            if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.DatabaseCreated = $true }
+            Invoke-DeltaDatabaseUpgrade -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword -FollowingInitialization
+        }
+        'Keep' {
+            Write-Detail "Database '$deltaDatabaseName' left unchanged, as requested - it is already at schema $($Script:DeltaArtifactContract.TargetSchemaVersion)."
+        }
+        default {
+            Stop-Setup "Internal error: unknown database decision '$($Script:DeltaDatabaseDecision)'."
         }
     }
 
     $databaseUrl = New-DatabaseUrl -PostgresHost $Script:PostgresHost -Port $Script:PostgresPort `
         -Username $Script:PostgresSuperuser -Password $superuserPassword -DatabaseName $deltaDatabaseName
     New-DeltaEnvironmentFile -DatabaseUrl $databaseUrl -ForceRegenerateFromTemplate:($Script:DeltaDeploymentLifecycle -eq 'Recreate')
-
-    if (-not $skipInitAndUpgrade) {
-        Invoke-DeltaDatabaseInit -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword
-        Invoke-DeltaDatabaseUpgrade -DatabaseName $deltaDatabaseName -SuperuserPassword $superuserPassword -FollowingInitialization
-    }
 }
-
 # ---------------------------------------------------------------------------
 # DELTA runtime dependencies (Phase 3)
 # ---------------------------------------------------------------------------
@@ -5406,6 +6092,8 @@ Re-run setup.ps1 and choose to stop DELTA when prompted, or stop it yourself fir
 '@
     }
 
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.AppWasRunning = $true }
+
     Write-Host ''
     Write-Step 'Stopping DELTA before deployment...'
 
@@ -5423,6 +6111,7 @@ Re-run setup.ps1 and choose to stop DELTA when prompted, or stop it yourself fir
     # chain) during migration, and any orphaned launcher left behind by one.
     # A no-op when the service stop already accounted for everything.
     Stop-RunningDeltaInstance -DeltaRuntimeRoot $Script:DeltaRuntimeRoot
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.AppStopped = $true }
 
     Write-Success '    DELTA stopped.'
 }
@@ -5554,6 +6243,771 @@ function Install-DeltaWindowsService {
 # .env at startup. See that file's own section header for the full
 # rationale; behavior here is unchanged.
 
+# ---------------------------------------------------------------------------
+# Deployment safety (installer v1.0.14): artifact contract, database
+# preflight, verified backups, activation check, failure recovery
+#
+# The order the orchestration block enforces:
+#
+#   1. Update-DeltaRuntimeArtifact        artifact STAGED in the installer
+#                                         folder - nothing on the server
+#                                         has changed yet
+#   2. Assert-DeltaStagedArtifactContract its database contract is valid
+#   3. Invoke-DeltaEarlyDatabasePreflight read-only: the existing database
+#                                         (from the deployed .env) can be
+#                                         carried to the artifact's schema
+#                                         - checked while DELTA still runs
+#   4. Suspend ... Install-PostGIS        prerequisites only
+#   5. Resolve-DeltaDatabasePlan          authoritative database decision
+#                                         and plan, then verified backups
+#                                         (New-DeltaDeploymentBackup)
+#   6. Install-DeltaRuntime ...           first change to the deployment
+#   7. Complete-DatabaseSetup             carries the plan out (one
+#                                         transaction, verified)
+#   8. start + Confirm-DeltaRuntimeStarted + Confirm-DeltaDeploymentActivated
+#                                         only now is it reported as done
+#
+# A failure anywhere is handled by Invoke-DeltaFailureRecovery from the
+# top-level catch, using $Script:DeltaDeploymentState.
+# ---------------------------------------------------------------------------
+
+function New-DeltaDeploymentState {
+    return [ordered]@{
+        ArtifactStaged          = $false
+        ArtifactVersion         = $null
+        ArtifactSchema          = $null
+        DeployedVersionBefore   = $null
+        AppWasRunning           = $false
+        AppStopped              = $false
+        DatabaseName            = $null
+        DatabaseVersionBefore   = $null
+        DatabaseAction          = $null
+        BackupDirectory         = $null
+        DatabaseBackup          = $null
+        RuntimeBackup           = $null
+        FreshMoveBackup         = $null
+        FilesReplaced           = $false
+        DatabaseMutationStarted = $false
+        DatabaseChanged         = $false
+        DatabaseCreated         = $false
+        DatabaseVersionAfter    = $null
+        Activated               = $false
+        RuntimeRestored         = $false
+        RuntimeRestoreError     = $null
+        RestoredLaunchMode      = $null
+    }
+}
+
+function Get-DeltaDeployedRuntimeVersion {
+    param([Parameter(Mandatory)][string]$AppRoot)
+    if (-not (Test-Path -LiteralPath (Join-Path -Path $AppRoot -ChildPath 'package.json'))) { return $null }
+    return (Get-DeltaRuntimeLocalVersion -RuntimeDirectory $AppRoot)
+}
+
+function Assert-DeltaStagedArtifactContract {
+    <#
+      Validates the STAGED artifact (the installer folder's
+      dts_shared_binary, as Update-DeltaRuntimeArtifact left it) before
+      anything on the server is touched, and states plainly that it is
+      staged, not deployed. An invalid contract stops setup here, with DELTA
+      still running exactly as before.
+    #>
+    Show-Section -Title 'DELTA Runtime Artifact Verification'
+
+    $contract = Get-DeltaArtifactSchemaContract -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory
+    if (-not $contract.IsValid) {
+        Stop-Setup @"
+The DELTA runtime artifact staged at $($Script:DeltaRuntimeSourceDirectory) does not carry a valid database migration contract:
+
+$(Format-DeltaSchemaContractErrors -Contract $contract)
+
+Nothing on this server has been changed: the artifact is only staged in the installer folder, and no DELTA files, configuration or database were touched.
+"@
+    }
+
+    $Script:DeltaArtifactContract = $contract
+    if ($Script:DeltaDeploymentState) {
+        $Script:DeltaDeploymentState.ArtifactStaged  = $true
+        $Script:DeltaDeploymentState.ArtifactVersion = $contract.PackageVersion
+        $Script:DeltaDeploymentState.ArtifactSchema  = $contract.TargetSchemaVersion
+    }
+
+    Write-Success '    Artifact database contract verified.'
+    Write-Detail "Staged at       : $($Script:DeltaRuntimeSourceDirectory) (staged only - not deployed yet)"
+    Write-Detail "Runtime version : $(if ($contract.PackageVersion) { $contract.PackageVersion } else { '(unreadable package.json)' })"
+    Write-Detail "Target schema   : $($contract.TargetSchemaVersion)"
+    Write-Detail "Migrates from   : $(if (@($contract.UpgradableVersions).Count) { @($contract.UpgradableVersions) -join ', ' } else { '(no migrations - fresh databases only)' })"
+    if ($contract.PackageVersion -and $contract.PackageVersion -ne $contract.TargetSchemaVersion) {
+        Write-Detail "Note: the runtime version ($($contract.PackageVersion)) and its schema version ($($contract.TargetSchemaVersion)) differ - the database must match the schema version, which is what this installer checks."
+    }
+}
+
+function Assert-DeltaDeployedArtifactMatchesStaged {
+    <#
+      The migration runs the DEPLOYED copy of the artifact's SQL. Refuses
+      unless that copy carries exactly the contract verified on the staged
+      artifact (same fingerprint over upgrade_database.sql, every step file
+      and dts_db_schema.sql).
+    #>
+    if (-not $Script:DeltaArtifactContract) {
+        Stop-Setup 'Internal error: the staged artifact contract was never verified.'
+    }
+    $deployed = Get-DeltaArtifactSchemaContract -RuntimeDirectory $Script:DeltaRuntimeRoot
+    if (-not $deployed.IsValid -or $deployed.Fingerprint -ne $Script:DeltaArtifactContract.Fingerprint) {
+        $why = if (-not $deployed.IsValid) { Format-DeltaSchemaContractErrors -Contract $deployed } else { '  - its database files differ from the staged artifact that was verified' }
+        Stop-Setup "The deployed runtime at $($Script:DeltaRuntimeRoot) does not match the verified staged artifact, so the database was not touched:`n$why"
+    }
+}
+
+function Invoke-DeltaEarlyDatabasePreflight {
+    <#
+      Read-only, and deliberately BEFORE Suspend-DeltaRuntimeForDeployment:
+      when an existing deployment's .env names a database this machine can
+      reach, its schema is checked against the staged artifact now, while
+      DELTA is still serving. A database the artifact cannot carry to its
+      schema (newer, unknown version, broken chain) stops setup here,
+      before anything is stopped or changed.
+
+      Best effort by design: no .env, no DATABASE_URL, no PostgreSQL client
+      or a connection failure only defers the check to
+      Resolve-DeltaDatabasePlan, which always runs before any application
+      file is replaced and is the authoritative gate.
+    #>
+    Show-Section -Title 'DELTA Database Preflight (read-only)'
+
+    $deployedVersion = Get-DeltaDeployedRuntimeVersion -AppRoot $Script:DeltaRuntimeRoot
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.DeployedVersionBefore = $deployedVersion }
+
+    $envPath = Join-Path -Path $Script:DeltaRuntimeRoot -ChildPath '.env'
+    if (-not (Test-Path -LiteralPath $envPath)) {
+        Write-Detail 'No existing DELTA configuration - nothing to check before deployment.'
+        return
+    }
+
+    $url = ConvertFrom-DatabaseUrl -DatabaseUrl (Get-EnvFileValue -Path $envPath -Key 'DATABASE_URL')
+    if (-not $url) {
+        Write-Detail 'The existing .env has no usable DATABASE_URL - the database is checked later, before any file is replaced.'
+        return
+    }
+
+    $pg = Find-PostgresInstallation
+    if (-not $pg.Found -or -not $pg.PsqlPath) {
+        Write-Detail 'No PostgreSQL client found yet - the database is checked later, before any file is replaced.'
+        return
+    }
+
+    $connection = New-DeltaPgConnection -BinDirectory (Split-Path -Path $pg.PsqlPath -Parent) -PostgresHost $url.PostgresHost `
+        -Port $url.Port -Username $url.Username -Password $url.Password
+    $state = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $url.DatabaseName
+    if (-not $state.Reachable -or $state.Error) {
+        Write-Detail 'The database could not be reached with the existing configuration - it is checked later, before any file is replaced.'
+        return
+    }
+    if (-not $state.Exists) {
+        Write-Detail "Database '$($url.DatabaseName)' does not exist yet - it will be created."
+        return
+    }
+
+    $plan = Resolve-DeltaSchemaMigrationPlan -Contract $Script:DeltaArtifactContract -DatabaseExists $true `
+        -DatabaseInitialized $state.Initialized -CurrentVersion $state.Version
+
+    Write-Detail "Deployed runtime : $(if ($deployedVersion) { $deployedVersion } else { '(unknown)' })"
+    Write-Detail "Database         : $($url.DatabaseName), schema $(if ($state.Version) { $state.Version } else { '(none)' })"
+    Write-Detail "Staged artifact  : runtime $($Script:DeltaArtifactContract.PackageVersion), schema $($Script:DeltaArtifactContract.TargetSchemaVersion)"
+
+    if ($plan.Action -eq 'Blocked') {
+        Stop-Setup @"
+This DELTA runtime cannot be deployed against the existing database.
+
+$($plan.Message)
+
+Nothing has been changed: DELTA was not stopped, and no files, configuration or database were touched.
+"@
+    }
+    Write-Success "    $($plan.Message)"
+}
+
+function Resolve-DeltaDatabasePlan {
+    <#
+      The authoritative database decision - after PostgreSQL/PostGIS are
+      confirmed, BEFORE Install-DeltaRuntime replaces anything. Moved here
+      from Complete-DatabaseSetup (installer v1.0.14):
+
+        - which database: the existing .env's (Upgrade lifecycle, no
+          prompt) or Read-DeltaDatabaseName
+        - what to do with an existing one: always Upgrade on a reused
+          PostgreSQL instance; otherwise Read-DeltaExistingDatabaseChoice,
+          with Recreate gated by Confirm-DeltaDatabaseRecreate
+        - the migration plan against the verified artifact contract.
+          Blocked stops here. Keep is only accepted when the database is
+          already at the artifact's schema - keeping an older or newer
+          schema would activate a runtime that does not match it.
+
+      Then takes the verified backups (New-DeltaDeploymentBackup) - also
+      before anything is replaced.
+    #>
+    Show-Section -Title 'DELTA Database Preflight'
+
+    $existingUrlComponents = Get-DeltaUpgradeDatabaseUrlComponents
+    if ($existingUrlComponents) {
+        Write-Host 'Existing DELTA database:'
+        Write-Detail $existingUrlComponents.DatabaseName
+        Write-Host ''
+        Write-Detail 'Using database from the existing DELTA configuration.'
+        $databaseName = $existingUrlComponents.DatabaseName
+    }
+    else {
+        $databaseName = Read-DeltaDatabaseName -DefaultName $Script:DefaultDeltaDatabaseName
+    }
+
+    $superuserPassword = Get-CachedPostgresSuperuserPassword
+    $connection = New-DeltaPgConnection -BinDirectory (Get-PostgresBinDirectory) -PostgresHost $Script:PostgresHost `
+        -Port $Script:PostgresPort -Username $Script:PostgresSuperuser -Password $superuserPassword
+
+    Write-Step "Checking database '$databaseName'..."
+    $state = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $databaseName
+    if (-not $state.Reachable) {
+        Stop-Setup "Could not connect to PostgreSQL to check database '$databaseName': $(Get-PostgresConnectionFailureReason -ErrorMessage $state.Error)`n`nNo DELTA application files or data were changed."
+    }
+    if ($state.Error) {
+        Stop-Setup "Could not read the schema state of database '$databaseName': $($state.Error)`n`nNo DELTA application files or data were changed."
+    }
+
+    $contract = $Script:DeltaArtifactContract
+    $decision = 'Initialize'
+    if ($state.Exists) {
+        $decision = if ($Script:PostgresReuseMode) { 'Upgrade' } else { Read-DeltaExistingDatabaseChoice -DatabaseName $databaseName }
+    }
+
+    $plan = Resolve-DeltaSchemaMigrationPlan -Contract $contract -DatabaseExists $state.Exists `
+        -DatabaseInitialized $state.Initialized -CurrentVersion $state.Version
+
+    switch ($decision) {
+        'Cancel' {
+            Stop-Setup 'Installation canceled by user. No DELTA application files or data were changed.'
+        }
+        'Recreate' {
+            if (-not (Confirm-DeltaDatabaseRecreate -DatabaseName $databaseName)) {
+                Stop-Setup 'Database recreation canceled by user. No DELTA application files or data were changed.'
+            }
+            $plan = [pscustomobject]@{
+                Action = 'Recreate'; Reason = $null; FromVersion = $state.Version; TargetVersion = $contract.TargetSchemaVersion
+                Steps = @(); Message = "The database will be backed up, dropped and created again at schema $($contract.TargetSchemaVersion)."
+            }
+        }
+        'Keep' {
+            if ($plan.Action -ne 'Current') {
+                Stop-Setup @"
+The database '$databaseName' cannot be kept unchanged with this runtime: it is at schema $(if ($state.Version) { $state.Version } else { '(unknown)' }), and this runtime requires schema $($contract.TargetSchemaVersion).
+
+Keeping it would activate application code that does not match its database. Choose "Upgrade" instead, or deploy a runtime artifact whose schema matches. No DELTA application files or data were changed.
+"@
+            }
+        }
+        default {
+            if ($plan.Action -eq 'Blocked') {
+                Stop-Setup @"
+This DELTA runtime cannot be deployed against database '$databaseName'.
+
+$($plan.Message)
+
+Runtime version : $($contract.PackageVersion)
+Target schema   : $($contract.TargetSchemaVersion)
+Database schema : $(if ($state.Version) { $state.Version } else { '(none)' })
+
+No DELTA application files or data were changed.
+"@
+            }
+        }
+    }
+
+    $Script:DeltaDatabaseName     = $databaseName
+    $Script:DeltaDatabaseDecision = $decision
+    $Script:DeltaDatabasePlan     = $plan
+    if ($Script:DeltaDeploymentState) {
+        $Script:DeltaDeploymentState.DatabaseName          = $databaseName
+        $Script:DeltaDeploymentState.DatabaseVersionBefore = $state.Version
+        $Script:DeltaDeploymentState.DatabaseAction        = $plan.Action
+    }
+
+    Write-Host ''
+    Write-Host 'Database plan:'
+    Write-Detail "Database       : $databaseName"
+    Write-Detail "Current schema : $(if ($state.Exists) { if ($state.Version) { $state.Version } else { '(none)' } } else { '(database does not exist yet)' })"
+    Write-Detail "Target schema  : $($contract.TargetSchemaVersion)"
+    Write-Detail "Action         : $($plan.Action)"
+    Write-Detail $plan.Message
+    foreach ($step in @($plan.Steps)) {
+        Write-Detail "  $($step.FromVersion) -> $($step.ToVersion)  ($($step.File))"
+    }
+
+    New-DeltaDeploymentBackup -Connection $connection
+}
+
+function Invoke-DeltaRobocopy {
+    <#
+      robocopy with this installer's fixed safety options; returns its exit
+      code (0-7 = success, 8+ = failure). /XJ: never follow junctions.
+      Robocopy also handles paths beyond MAX_PATH, which node_modules trees
+      reach and Copy-Item in Windows PowerShell 5.1 does not.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string[]]$Options,
+        [string[]]$ExcludeDirectories = @()
+    )
+    $arguments = @($Source, $Destination) + $Options + @('/XJ', '/R:1', '/W:1', '/NP', '/NFL', '/NDL', '/NJH', '/NJS')
+    if (@($ExcludeDirectories).Count -gt 0) { $arguments += @('/XD') + $ExcludeDirectories }
+    $null = & robocopy.exe @arguments
+    return $LASTEXITCODE
+}
+
+function Get-DeltaRuntimeBackupExclusions {
+    param([Parameter(Mandatory)][string]$AppRoot)
+    # uploads\ and logs\ are runtime data the deployment never replaces
+    # (Install-DeltaRuntime only writes artifact files), so they stay in
+    # place on every path and are never part of the runtime copy.
+    return @((Join-Path -Path $AppRoot -ChildPath 'uploads'), (Join-Path -Path $AppRoot -ChildPath 'logs'))
+}
+
+function Get-DeltaRuntimeRestoreExclusions {
+    param([Parameter(Mandatory)][string]$AppRoot)
+    # The file mirror additionally leaves service\ (the installer-managed
+    # DeltaApp/WinSW directory) alone: whether a service belongs to the
+    # restored deployment at all is decided separately, by
+    # Restore-DeltaServiceLaunchMode - mirroring a legacy backup that has no
+    # service\ would otherwise delete the executable a registered service
+    # still points at.
+    return @(Get-DeltaRuntimeBackupExclusions -AppRoot $AppRoot) + @(Join-Path -Path $AppRoot -ChildPath 'service')
+}
+
+function Format-DeltaRobocopyExclusions {
+    <# The /XD arguments of a printed robocopy command: each path double-quoted. #>
+    param([Parameter(Mandatory)][string[]]$Paths)
+    return (($Paths | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+}
+
+function Backup-DeltaRuntimeFiles {
+    <#
+      Copies the deployed runtime - application files, node_modules, .env
+      and, when the deployment is service-managed, its service\ directory;
+      everything except uploads\ and logs\ - to $Destination, then verifies
+      it: a second, list-only robocopy pass must find no file that differs
+      (size/timestamp) or is missing. Throws on any failure.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$AppRoot,
+        [Parameter(Mandatory)][string]$Destination
+    )
+    $exclude = Get-DeltaRuntimeBackupExclusions -AppRoot $AppRoot
+    $copy = Invoke-DeltaRobocopy -Source $AppRoot -Destination $Destination -Options @('/E', '/COPY:DAT', '/DCOPY:DAT') -ExcludeDirectories $exclude
+    if ($copy -ge 8) { throw "robocopy could not copy the runtime to $Destination (exit code $copy)." }
+    $verify = Invoke-DeltaRobocopy -Source $AppRoot -Destination $Destination -Options @('/E', '/L') -ExcludeDirectories $exclude
+    if ($verify -ne 0) { throw "The runtime backup at $Destination does not match $AppRoot (verification pass exit code $verify)." }
+}
+
+function Restore-DeltaRuntimeFiles {
+    <#
+      Puts a verified runtime backup back: mirrors it onto $AppRoot (files
+      this run added are removed) while uploads\, logs\ and service\ are
+      excluded, so they are neither overwritten nor purged. Verified the
+      same way as the backup. Throws on any failure. The service\ directory
+      and registration are handled by Restore-DeltaServiceLaunchMode.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$BackupPath,
+        [Parameter(Mandatory)][string]$AppRoot
+    )
+    $exclude = Get-DeltaRuntimeRestoreExclusions -AppRoot $AppRoot
+    $copy = Invoke-DeltaRobocopy -Source $BackupPath -Destination $AppRoot -Options @('/MIR', '/COPY:DAT', '/DCOPY:DAT') -ExcludeDirectories $exclude
+    if ($copy -ge 8) { throw "robocopy could not restore $BackupPath to $AppRoot (exit code $copy)." }
+    # Verification: every backed-up file must now be present and identical -
+    # a list-only pass may find nothing to copy (bit 1), no mismatch (bit 4)
+    # and no failure (bit 8). Bit 2 ("extras") is tolerated: robocopy always
+    # sets it for the excluded directories that exist only on the
+    # destination (checked directly, with and without /XX), and files the
+    # failed deployment added were already purged by the /MIR pass above,
+    # which reports a purge failure as 8+.
+    $verify = Invoke-DeltaRobocopy -Source $BackupPath -Destination $AppRoot -Options @('/E', '/L') -ExcludeDirectories $exclude
+    if (($verify -band 13) -ne 0) { throw "After the restore, $AppRoot still differs from $BackupPath (verification pass exit code $verify)." }
+}
+
+function Restore-DeltaServiceLaunchMode {
+    <#
+      Returns the DELTA launch mode to what the backed-up deployment used.
+      The service definition is generated against the deployed node_modules
+      (Resolve-DeltaServeCliPath), so a definition written for the NEW
+      runtime does not start the restored one (for example, 0.2.3's
+      @react-router/serve has no bin.cjs -> MODULE_NOT_FOUND restart loop).
+
+        backup has service\   the deployment was service-managed: its own
+                              service\ files are mirrored back; the
+                              registration (same name and path) is kept.
+                              Returns 'Service'.
+        backup has none       the deployment was legacy (installer v1.0.11
+                              and earlier): the service this run registered
+                              is unregistered (Uninstall-DeltaWindowsService)
+                              and its directory removed. Returns 'Legacy'.
+      Throws on failure.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$BackupPath,
+        [Parameter(Mandatory)][string]$AppRoot
+    )
+    $backupService = Join-Path -Path $BackupPath -ChildPath 'service'
+    $liveService   = Join-Path -Path $AppRoot -ChildPath 'service'
+    if (Test-Path -LiteralPath $backupService -PathType Container) {
+        if (Test-DeltaServiceInstalled) { $null = Stop-DeltaWindowsService }
+        $copy = Invoke-DeltaRobocopy -Source $backupService -Destination $liveService -Options @('/MIR', '/COPY:DAT', '/DCOPY:DAT')
+        if ($copy -ge 8) { throw "robocopy could not restore the service files to $liveService (exit code $copy)." }
+        return 'Service'
+    }
+    if (Test-DeltaServiceInstalled) {
+        if (-not (Uninstall-DeltaWindowsService -AppRoot $AppRoot)) {
+            throw "The $($Script:DeltaServiceName) service registered by this run could not be removed; remove it with: sc.exe delete $($Script:DeltaServiceName)"
+        }
+    }
+    if (Test-Path -LiteralPath $liveService) {
+        Remove-Item -LiteralPath $liveService -Recurse -Force -ErrorAction Stop
+    }
+    return 'Legacy'
+}
+
+function Get-DeltaStartCommandText {
+    param([Parameter(Mandatory)][string]$AppRoot, [bool]$ServiceInstalled)
+    if ($ServiceInstalled) { return "Start-Service -Name $($Script:DeltaServiceName)" }
+    return "cd `"$AppRoot`"; .\start.bat"
+}
+
+function Get-DeltaFullRollbackCommands {
+    <#
+      The printed full rollback. Whether the restored deployment runs as a
+      service is decided by the BACKUP (does it hold service\), not by what
+      is registered now - see Restore-DeltaServiceLaunchMode.
+    #>
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$AppRoot,
+        [bool]$ServiceInstalled,
+        [string]$BinDirectory,
+        [string]$PostgresHost = 'localhost',
+        [string]$Port = '5432',
+        [string]$Username = 'postgres'
+    )
+    $backupHasService = [bool]($State.RuntimeBackup -and (Test-Path -LiteralPath (Join-Path -Path $State.RuntimeBackup -ChildPath 'service') -PathType Container))
+    $lines = @()
+    $lines += "  1. Stop DELTA: $(if ($ServiceInstalled) { "Stop-Service -Name $($Script:DeltaServiceName)" } else { 'stop the DELTA node process (or Stop-Service -Name ' + $Script:DeltaServiceName + ' if this run registered it)' })"
+    if ($State.DatabaseBackup) {
+        $pgRestore = if ($BinDirectory) { Join-Path -Path $BinDirectory -ChildPath 'pg_restore.exe' } else { 'pg_restore.exe' }
+        $lines += "  2. Restore the database (recreates '$($State.DatabaseName)' from the backup; prompts for the PostgreSQL password):"
+        $lines += "     & `"$pgRestore`" -h $PostgresHost -p $Port -U $Username -d postgres --clean --if-exists --create --exit-on-error `"$($State.DatabaseBackup.Path)`""
+    }
+    else {
+        $lines += '  2. (No database backup was needed for this run.)'
+    }
+    if ($State.RuntimeBackup) {
+        $exclude = Get-DeltaRuntimeRestoreExclusions -AppRoot $AppRoot
+        $lines += '  3. Restore the application files (uploads\, logs\ and service\ are left in place):'
+        $lines += "     robocopy `"$($State.RuntimeBackup)`" `"$AppRoot`" /MIR /XJ /XD $(Format-DeltaRobocopyExclusions -Paths $exclude)"
+        if ($backupHasService) {
+            $lines += '  4. Restore the service files of the previous deployment:'
+            $lines += "     robocopy `"$(Join-Path -Path $State.RuntimeBackup -ChildPath 'service')`" `"$(Join-Path -Path $AppRoot -ChildPath 'service')`" /MIR /XJ"
+            $lines += "  5. Start DELTA: $(Get-DeltaStartCommandText -AppRoot $AppRoot -ServiceInstalled $true)"
+        }
+        else {
+            $lines += '  4. The previous deployment ran WITHOUT a Windows service. If this run registered the DeltaApp service, remove it'
+            $lines += '     (its definition was generated for the new runtime and does not start the restored one):'
+            $lines += "     sc.exe delete $($Script:DeltaServiceName); Remove-Item -LiteralPath `"$(Join-Path -Path $AppRoot -ChildPath 'service')`" -Recurse -Force"
+            $lines += "  5. Start DELTA the way it ran before: $(Get-DeltaStartCommandText -AppRoot $AppRoot -ServiceInstalled $false)"
+        }
+    }
+    else {
+        $lines += '  3. (No application files existed before this run.)'
+        $lines += "  4. Start DELTA: $(Get-DeltaStartCommandText -AppRoot $AppRoot -ServiceInstalled $ServiceInstalled)"
+    }
+    return $lines
+}
+function New-DeltaDeploymentBackup {
+    <#
+      Verified backups before the first change to the deployment, under
+      <AppRoot>-backups\<timestamp>\:
+        runtime\        the deployed runtime (Backup-DeltaRuntimeFiles) -
+                        whenever one exists
+        <db>.dump       pg_dump -Fc, proven readable (Backup-DeltaDatabase)
+                        - whenever the database will be migrated or dropped
+        RECOVERY.txt    the full-rollback commands for exactly these files
+      Any backup failure stops setup here - no deployment proceeds without
+      the backup it needs. A fresh install with nothing deployed and no
+      existing database needs none.
+    #>
+    param([Parameter(Mandatory)]$Connection)
+
+    $plan = $Script:DeltaDatabasePlan
+    $needDatabase = $plan.Action -in @('Migrate', 'Recreate')
+    $runtimeExists = Test-Path -LiteralPath (Join-Path -Path $Script:DeltaRuntimeRoot -ChildPath 'package.json')
+
+    if (-not $needDatabase -and -not $runtimeExists) {
+        Write-Detail 'Nothing deployed yet and no existing database to change - no backup needed.'
+        return
+    }
+
+    Show-Section -Title 'Pre-deployment Backup'
+    $backupDirectory = Join-Path -Path "$($Script:DeltaRuntimeRoot)-backups" -ChildPath (Get-Date -Format 'yyyy-MM-dd-HHmmss')
+    try {
+        New-Item -ItemType Directory -Path $backupDirectory -Force -ErrorAction Stop | Out-Null
+    }
+    catch {
+        Stop-Setup "Could not create the backup directory $($backupDirectory): $($_.Exception.Message)`n`nNo DELTA application files or data were changed."
+    }
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.BackupDirectory = $backupDirectory }
+    Write-Detail "Backup directory: $backupDirectory"
+
+    if ($runtimeExists) {
+        $runtimeBackup = Join-Path -Path $backupDirectory -ChildPath 'runtime'
+        Write-Step "Backing up the deployed runtime ($(Get-DeltaDeployedRuntimeVersion -AppRoot $Script:DeltaRuntimeRoot))..."
+        try {
+            Backup-DeltaRuntimeFiles -AppRoot $Script:DeltaRuntimeRoot -Destination $runtimeBackup
+        }
+        catch {
+            Stop-Setup "The application backup failed, so the deployment was not started: $($_.Exception.Message)`n`nNo DELTA application files or data were changed."
+        }
+        if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.RuntimeBackup = $runtimeBackup }
+        Write-Success '    Runtime backup verified.'
+    }
+
+    if ($needDatabase) {
+        $dumpPath = Join-Path -Path $backupDirectory -ChildPath "$($Script:DeltaDatabaseName).dump"
+        Write-Step "Backing up database '$($Script:DeltaDatabaseName)' (pg_dump)..."
+        $backup = Backup-DeltaDatabase -Connection $Connection -DatabaseName $Script:DeltaDatabaseName -DestinationFile $dumpPath
+        if (-not $backup.Succeeded) {
+            Stop-Setup "The database backup failed, so the deployment was not started: $($backup.Error)`n`nNo DELTA application files or data were changed."
+        }
+        if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.DatabaseBackup = $backup }
+        Write-Success ('    Database backup verified ({0:N1} MB, schema {1}, SHA-256 {2}).' -f ($backup.SizeBytes / 1MB), $backup.SchemaVersion, $backup.Sha256)
+    }
+
+    if ($Script:DeltaDeploymentState) {
+        $recoveryLines = @(
+            "DELTA pre-deployment backup - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+            "Installer version : $($Script:DeltaInstallerVersion)"
+            "Application       : $($Script:DeltaRuntimeRoot)"
+            "Runtime before    : $($Script:DeltaDeploymentState.DeployedVersionBefore)"
+            "Runtime deploying : $($Script:DeltaArtifactContract.PackageVersion) (schema $($Script:DeltaArtifactContract.TargetSchemaVersion))"
+            "Database          : $($Script:DeltaDatabaseName), schema $($Script:DeltaDeploymentState.DatabaseVersionBefore), plan $($plan.Action)"
+            ''
+            'Full rollback to the state before this run (database AND files together -'
+            'never the files alone once the database has been migrated):'
+        ) + (Get-DeltaFullRollbackCommands -State $Script:DeltaDeploymentState -AppRoot $Script:DeltaRuntimeRoot `
+                -ServiceInstalled (Test-DeltaServiceInstalled) -BinDirectory $Connection.BinDirectory `
+                -PostgresHost $Connection.PostgresHost -Port $Connection.Port -Username $Connection.Username)
+        Set-Content -LiteralPath (Join-Path -Path $backupDirectory -ChildPath 'RECOVERY.txt') -Value $recoveryLines -Encoding UTF8
+        Write-Detail "Recovery instructions: $(Join-Path -Path $backupDirectory -ChildPath 'RECOVERY.txt')"
+    }
+}
+
+function Confirm-DeltaDeploymentActivated {
+    <#
+      The last gate before anything is reported as done, after
+      Confirm-DeltaRuntimeStarted proved process, port and HTTP. Verifies
+      the facts the deployment claims: the deployed runtime IS the verified
+      artifact (same database contract fingerprint and package version),
+      the database IS at the artifact's schema, and, when service-managed,
+      the service is running. Only then is the deployment "activated".
+
+      If the operator left an existing instance running instead of
+      restarting it, the new deployment is not active: that is reported as
+      pending - unless the database was migrated, because then the
+      still-running process is the previous version on the new schema, and
+      that is a failure, not a pending success.
+    #>
+    Show-Section -Title 'Deployment Verification'
+
+    $state = $Script:DeltaDeploymentState
+    if ($Script:DeltaSkipManagedInstanceRestart) {
+        if ($state -and $state.DatabaseChanged) {
+            Stop-Setup "The database was migrated to schema $($Script:DeltaArtifactContract.TargetSchemaVersion), but the previously running DELTA instance was left running instead of being restarted. That process is the previous version running against the new schema. Restart DELTA now so the deployed version $($Script:DeltaArtifactContract.PackageVersion) is the one serving: $(Get-DeltaStartCommandText -AppRoot $Script:DeltaRuntimeRoot -ServiceInstalled (Test-DeltaServiceInstalled))"
+        }
+        Write-Host 'Deployment completed but NOT activated: the existing DELTA instance was left running.' -ForegroundColor Yellow
+        return
+    }
+
+    $deployed = Get-DeltaArtifactSchemaContract -RuntimeDirectory $Script:DeltaRuntimeRoot
+    if (-not $deployed.IsValid -or $deployed.Fingerprint -ne $Script:DeltaArtifactContract.Fingerprint -or
+        $deployed.PackageVersion -ne $Script:DeltaArtifactContract.PackageVersion) {
+        Stop-Setup "Deployment verification failed: the runtime at $($Script:DeltaRuntimeRoot) (version $($deployed.PackageVersion)) is not the verified artifact (version $($Script:DeltaArtifactContract.PackageVersion))."
+    }
+
+    $connection = New-DeltaPgConnection -BinDirectory (Get-PostgresBinDirectory) -PostgresHost $Script:PostgresHost `
+        -Port $Script:PostgresPort -Username $Script:PostgresSuperuser -Password (Get-CachedPostgresSuperuserPassword)
+    $db = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $Script:DeltaDatabaseName
+    if ($db.Version -ne $Script:DeltaArtifactContract.TargetSchemaVersion) {
+        Stop-Setup "Deployment verification failed: database '$($Script:DeltaDatabaseName)' is at schema '$($db.Version)', but the deployed runtime requires $($Script:DeltaArtifactContract.TargetSchemaVersion)."
+    }
+
+    if (Test-DeltaServiceInstalled) {
+        $service = Get-Service -Name $Script:DeltaServiceName -ErrorAction SilentlyContinue
+        if (-not $service -or $service.Status -ne 'Running') {
+            Stop-Setup "Deployment verification failed: the $($Script:DeltaServiceName) service is not running (status: $(if ($service) { $service.Status } else { 'not found' }))."
+        }
+    }
+
+    if ($state) {
+        $state.Activated = $true
+        $state.DatabaseVersionAfter = $db.Version
+    }
+    Write-Success '    Deployment verified and active.'
+    Write-Detail "Runtime : $($deployed.PackageVersion) at $($Script:DeltaRuntimeRoot)"
+    Write-Detail "Schema  : $($db.Version) (database $($Script:DeltaDatabaseName))"
+    if (Test-DeltaServiceInstalled) { Write-Detail "Service : $($Script:DeltaServiceName) running" }
+    Write-Detail 'HTTP    : responding'
+}
+
+function Get-DeltaRecoveryGuidance {
+    <#
+      Pure: the operator-facing recovery text for wherever this run
+      stopped, from $State alone. The rule it encodes: application files
+      are only ever restored ON THEIR OWN while the database is verified
+      unchanged. Once the database has changed, the only rollback offered
+      is database and files together - or fixing forward.
+    #>
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$AppRoot,
+        [bool]$ServiceInstalled,
+        [string]$BinDirectory,
+        [string]$PostgresHost = 'localhost',
+        [string]$Port = '5432',
+        [string]$Username = 'postgres'
+    )
+
+    $start = Get-DeltaStartCommandText -AppRoot $AppRoot -ServiceInstalled $ServiceInstalled
+    $lines = @('What this run changed, and how to recover:', '')
+
+    if ($State.Activated) {
+        $lines += "The new deployment is already active and verified (runtime $($State.ArtifactVersion), schema $($State.DatabaseVersionAfter)). Only a later step failed - fix the cause shown above and re-run setup.ps1."
+    }
+    elseif ($State.DatabaseChanged) {
+        $from = if ($State.DatabaseVersionBefore) { $State.DatabaseVersionBefore } else { '(new)' }
+        $now  = if ($State.DatabaseVersionAfter) { $State.DatabaseVersionAfter } else { '(unknown)' }
+        $lines += "DATABASE CHANGED: '$($State.DatabaseName)' went from schema $from to $now. The new runtime is deployed but NOT activated."
+        $lines += 'Do NOT restore the previous application files on their own - the previous version does not match the changed database.'
+        $lines += ''
+        $lines += 'Option A (recommended) - fix forward: resolve the cause shown above, then re-run setup.ps1 and choose Update DELTA. It finds the database already at the new schema and finishes the deployment.'
+        $lines += ''
+        $lines += 'Option B - full rollback, database AND files together:'
+        $lines += Get-DeltaFullRollbackCommands -State $State -AppRoot $AppRoot -ServiceInstalled $ServiceInstalled `
+            -BinDirectory $BinDirectory -PostgresHost $PostgresHost -Port $Port -Username $Username
+    }
+    else {
+        if ($State.DatabaseMutationStarted) {
+            $lines += "The database migration failed and was ROLLED BACK: '$($State.DatabaseName)' is verified unchanged at schema $($State.DatabaseVersionBefore)."
+        }
+        elseif ($State.DatabaseCreated) {
+            $lines += "A NEW database '$($State.DatabaseName)' was created by this run. It holds no previous data; re-running setup.ps1 will offer to upgrade, recreate or keep it."
+        }
+        else {
+            $lines += 'The DELTA database was not changed.'
+        }
+
+        if ($State.FilesReplaced) {
+            if ($State.RuntimeRestored) {
+                $lines += "The previous application files were RESTORED automatically from the verified backup ($($State.RuntimeBackup)), so the deployment again matches the unchanged database. Launch mode restored: $(if ($State.RestoredLaunchMode -eq 'Legacy') { 'legacy (no Windows service), as before this run' } else { 'the previous DeltaApp service files' })."
+            }
+            elseif ($State.RuntimeBackup) {
+                $lines += 'The new application files were deployed, and could not be restored automatically.'
+                if ($State.RuntimeRestoreError) { $lines += "  ($($State.RuntimeRestoreError))" }
+                $exclude = Get-DeltaRuntimeRestoreExclusions -AppRoot $AppRoot
+                $lines += 'Restore them (safe - the database is unchanged), then return the launch mode to the previous one (see RECOVERY.txt step 4):'
+                $lines += "  robocopy `"$($State.RuntimeBackup)`" `"$AppRoot`" /MIR /XJ /XD $(Format-DeltaRobocopyExclusions -Paths $exclude)"
+            }
+            elseif ($State.FreshMoveBackup) {
+                $lines += "The previous deployment was moved to $($State.FreshMoveBackup) (Completely fresh installation) and is untouched there."
+            }
+            else {
+                $lines += 'This was a first deployment - there were no previous application files to restore.'
+            }
+        }
+        else {
+            $lines += 'The deployed DELTA application files were not changed.'
+            if ($State.ArtifactStaged -and $State.ArtifactVersion) {
+                $lines += "The new runtime $($State.ArtifactVersion) was only STAGED in the installer folder - it was not deployed."
+            }
+        }
+
+        if ($State.AppStopped) {
+            $lines += ''
+            $lines += "DELTA was stopped for this update and is NOT running now. Start it: $start"
+        }
+        elseif ($State.AppWasRunning) {
+            $lines += ''
+            $lines += 'DELTA was not stopped - it is still running as before.'
+        }
+    }
+
+    if ($State.BackupDirectory) {
+        $lines += ''
+        $lines += "Backups and RECOVERY.txt: $($State.BackupDirectory)"
+    }
+    return $lines
+}
+
+function Invoke-DeltaFailureRecovery {
+    <#
+      Called from the top-level catch. Never throws. The one automatic
+      action it may take: when the new runtime files were deployed but the
+      database is verified unchanged and nothing was activated, the
+      verified runtime backup is restored, because then the restored files
+      match the database exactly. Code is never rolled back on its own
+      against a changed database. Then prints Get-DeltaRecoveryGuidance.
+    #>
+    $state = $Script:DeltaDeploymentState
+    # Only the install/update flow has anything to recover; a failed
+    # main-menu action (restart, e-mail settings, ...) never reached it.
+    if (-not $state -or -not $state.ArtifactStaged) { return }
+
+    try {
+        if ($state.FilesReplaced -and $state.RuntimeBackup -and -not $state.DatabaseChanged -and -not $state.Activated) {
+            Write-Host ''
+            Write-Step 'Restoring the previous application files (the database is unchanged)...'
+            try {
+                # A failure during startup validation can leave the NEW
+                # version running (or a supervisor restarting it) out of the
+                # very files about to be replaced - stop it first, the same
+                # way Suspend-DeltaRuntimeForDeployment does.
+                if ($state.FilesReplaced -and (Test-DeltaServiceInstalled)) { $null = Stop-DeltaWindowsService }
+                Stop-RunningDeltaInstance -DeltaRuntimeRoot $Script:DeltaRuntimeRoot
+                Restore-DeltaRuntimeFiles -BackupPath $state.RuntimeBackup -AppRoot $Script:DeltaRuntimeRoot
+                $state.RestoredLaunchMode = Restore-DeltaServiceLaunchMode -BackupPath $state.RuntimeBackup -AppRoot $Script:DeltaRuntimeRoot
+                $state.RuntimeRestored = $true
+                Write-Success '    Previous application files restored and verified.'
+            }
+            catch {
+                $state.RuntimeRestoreError = $_.Exception.Message
+                Write-Host "    Automatic restore failed: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+
+        $bin = $null
+        try { $pg = Find-PostgresInstallation; if ($pg.Found -and $pg.PsqlPath) { $bin = Split-Path -Path $pg.PsqlPath -Parent } } catch { $bin = $null }
+        $serviceInstalled = $false
+        try { $serviceInstalled = [bool](Test-DeltaServiceInstalled) } catch { $serviceInstalled = $false }
+
+        $guidance = Get-DeltaRecoveryGuidance -State $state -AppRoot $Script:DeltaRuntimeRoot -ServiceInstalled $serviceInstalled `
+            -BinDirectory $bin -PostgresHost $Script:PostgresHost -Port $Script:PostgresPort -Username $Script:PostgresSuperuser
+
+        Write-Host ''
+        foreach ($line in $guidance) { Write-Host $line -ForegroundColor Yellow }
+
+        if ($state.BackupDirectory -and (Test-Path -LiteralPath $state.BackupDirectory)) {
+            Add-Content -LiteralPath (Join-Path -Path $state.BackupDirectory -ChildPath 'RECOVERY.txt') -Encoding UTF8 -Value (@('', "---- Setup stopped at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ----") + $guidance)
+        }
+    }
+    catch {
+        Write-Host "Recovery guidance could not be produced: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
 function Initialize-Setup {
     Show-Section -Title 'DELTA Windows Installer' -Subtitle "Version $Script:DeltaInstallerVersion"
 
@@ -5583,7 +7037,14 @@ function Resolve-DeltaAppRoot {
       $PSScriptRoot, and why $Script:DeltaRuntimeRoot is never assumed
       to be a stable value the way that default is.
     #>
-    $Script:DeltaRuntimeRoot = Read-DeltaAppRoot
+    if ($Script:DeltaApprovedOperation -eq 'Update' -and $Script:DeltaApprovedAppRoot) {
+        # Installer v1.0.14: the directory was detected and the update of it
+        # confirmed on the first screen (Show-MainMenu) - not asked again.
+        $Script:DeltaRuntimeRoot = $Script:DeltaApprovedAppRoot
+    }
+    else {
+        $Script:DeltaRuntimeRoot = Read-DeltaAppRoot
+    }
 
     Write-Host ''
     Write-Host 'DELTA application directory:'
@@ -5751,6 +7212,7 @@ function Backup-ExistingDeltaDeployment {
     catch {
         Stop-Setup "Failed to back up the existing DELTA deployment to $backupPath - nothing was removed. $($_.Exception.Message)"
     }
+    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.FreshMoveBackup = $backupPath }
 
     Write-Success "    Backup complete: $backupPath"
 }
@@ -5818,7 +7280,10 @@ function Resolve-ExistingDeltaDeployment {
     }
 
     while ($true) {
-        $choice = Read-DeltaDeploymentLifecycleChoice -FoundItems $foundItems
+        # Installer v1.0.14: an Update confirmed on the first screen IS the
+        # Upgrade lifecycle - it is not asked a second time. Reinstall and
+        # every path from the management menu still get this prompt.
+        $choice = if ($Script:DeltaApprovedOperation -eq 'Update') { 'Upgrade' } else { Read-DeltaDeploymentLifecycleChoice -FoundItems $foundItems }
 
         if ($choice -eq 'Fresh') {
             if (-not (Confirm-DeltaFreshInstallation)) {
@@ -5869,8 +7334,10 @@ function Register-DeltaInstallation {
       directory, per Resolve-DeltaAppRoot, never a hardcoded C:\DELTA) and
       which version of this installer put it there (Version, from
       $Script:DeltaInstallerVersion - lib\DeltaInstaller.Version.ps1 -
-      never hand-duplicated here). Only InstallPath/Version exist at this
-      stage; no other registry metadata is introduced.
+      never hand-duplicated here). Since installer v1.0.14 it also records
+      RuntimeVersion/SchemaVersion - the verified deployed runtime and
+      database schema - but only when Confirm-DeltaDeploymentActivated
+      verified them this run.
 
       Called last in the orchestration block below, only once every real
       installation phase before it has already succeeded - a failed or
@@ -5922,6 +7389,15 @@ function Register-DeltaInstallation {
 
         Set-ItemProperty -LiteralPath $Script:DeltaRegistryKeyPath -Name 'InstallPath' -Value $Script:DeltaRuntimeRoot -Type String -ErrorAction Stop
         Set-ItemProperty -LiteralPath $Script:DeltaRegistryKeyPath -Name 'Version' -Value $Script:DeltaInstallerVersion -Type String -ErrorAction Stop
+
+        # Installer v1.0.14: what is actually deployed, recorded only once
+        # Confirm-DeltaDeploymentActivated verified it - never the staged
+        # artifact's claim. Informational; no installer logic reads them.
+        $state = $Script:DeltaDeploymentState
+        if ($state -and $state.Activated -and $Script:DeltaArtifactContract) {
+            Set-ItemProperty -LiteralPath $Script:DeltaRegistryKeyPath -Name 'RuntimeVersion' -Value $Script:DeltaArtifactContract.PackageVersion -Type String -ErrorAction Stop
+            Set-ItemProperty -LiteralPath $Script:DeltaRegistryKeyPath -Name 'SchemaVersion' -Value $state.DatabaseVersionAfter -Type String -ErrorAction Stop
+        }
     }
     catch {
         Stop-Setup "Failed to register the DELTA installation in the Windows Registry ($($Script:DeltaRegistryKeyPath)): $($_.Exception.Message). This usually means Administrator privileges are required - re-run this script from an elevated PowerShell session."
@@ -6009,6 +7485,7 @@ function Set-DeltaManagedInstanceRestartPolicy {
 # ---------------------------------------------------------------------------
 
 try {
+    $Script:DeltaDeploymentState = New-DeltaDeploymentState
     Initialize-Setup
 
     if (-not (Show-MainMenu)) {
@@ -6017,8 +7494,27 @@ try {
         exit 0
     }
 
-    Update-DeltaRuntimeArtifact -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory -ProjectRoot $Script:ProjectRoot
+    # STAGES the artifact in the installer folder only - nothing deployed.
+    Update-DeltaRuntimeArtifact -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory -ProjectRoot $Script:ProjectRoot -ApprovedVersion $Script:DeltaApprovedRuntimeVersion
+
+    # Installer v1.0.14: the staged artifact's database contract is
+    # validated before anything on the server changes.
+    Assert-DeltaStagedArtifactContract
     Resolve-DeltaAppRoot
+
+    # The Node.js DECISION (detect, classify, prompt for an upgrade, obtain
+    # and SHA-256-verify the MSI) happens before DELTA is suspended, so a
+    # declined upgrade, a failed download or a checksum mismatch never
+    # leaves a running DELTA stopped for nothing - and a run that cannot
+    # end with a usable Node.js stops while DELTA is still serving.
+    # Install-NodeJs, below, carries the plan out after the suspension.
+    Resolve-NodeJsRuntimePlan
+
+    # Installer v1.0.14: read-only check of an existing deployment's
+    # database against the staged artifact, while DELTA is still running -
+    # a database the artifact cannot carry stops setup before anything is
+    # stopped or changed.
+    Invoke-DeltaEarlyDatabasePreflight
 
     # Must precede Resolve-ExistingDeltaDeployment, not merely
     # Install-DeltaRuntime: the "Completely fresh installation" lifecycle
@@ -6031,6 +7527,11 @@ try {
     Install-NodeJs
     Install-PostgreSql
     Install-PostGIS
+
+    # Installer v1.0.14: the authoritative database decision and migration
+    # plan, then the verified backups - all before the first application
+    # file is replaced. Complete-DatabaseSetup, below, only carries it out.
+    Resolve-DeltaDatabasePlan
     Install-DeltaRuntime
     Install-DeltaDependencies
     Initialize-DeltaRuntimeDirectories
@@ -6041,6 +7542,7 @@ try {
     Confirm-DeltaRuntimeNotRunning
     Start-DeltaRuntimeForValidation
     Confirm-DeltaRuntimeStarted
+    Confirm-DeltaDeploymentActivated
     Register-DeltaInstallation
 
     # Phase 5 (Windows Service) is now Install-DeltaWindowsService, above.
@@ -6088,5 +7590,6 @@ catch {
     Write-Host 'DELTA Setup failed.' -ForegroundColor Red
     Write-Host ('=' * $Script:BannerWidth) -ForegroundColor Red
     Write-Host $_.Exception.Message -ForegroundColor Red
+    Invoke-DeltaFailureRecovery
     exit 1
 }

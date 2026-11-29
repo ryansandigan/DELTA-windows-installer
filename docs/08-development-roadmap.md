@@ -91,7 +91,7 @@ Legend: ✅ Completed · 🔶 In progress · ⬜ Planned
 
 **Status:** ✅ Completed
 
-**Objective:** Automate installation and validation of Node.js v24.18.0 and npm, idempotently.
+**Objective:** Automate installation and validation of Node.js and npm, idempotently, against a recommended security baseline (currently v24.22.3; see [02 §Node.js version policy](02-windows-installation.md#nodejs-version-policy)).
 
 **Dependencies:** None — first phase.
 
@@ -106,20 +106,21 @@ Legend: ✅ Completed · 🔶 In progress · ⬜ Planned
 **Checklist:**
 
 - [x] Detect existing Node.js installation (PATH → registry → well-known paths, in that order)
-- [x] Exact-version match short-circuits the whole phase (no download, no install)
+- [x] ~~Exact-version match short-circuits the whole phase~~ — replaced in v1.0.14: an equal or newer runtime (any major) short-circuits the phase, never downgraded; an older one is offered the upgrade (explicit Y/N, decline continues)
 - [x] Download official MSI (`Invoke-WebRequest`, TLS 1.2 forced, temp working directory — never a hardcoded path)
 - [x] Silent installation (`msiexec /qn /norestart`, admin-rights check before attempting)
-- [x] Validate installation (exact version match + npm presence, re-resolved via a refreshed session PATH)
+- [x] Validate installation (baseline policy + npm presence, re-resolved via a refreshed session PATH; a failed upgrade with a usable old runtime continues with a warning and is never reported as an upgrade)
 - [x] Cleanup installer (MSI deleted after successful validation; install log kept for audit)
 - [x] Handle reboot-required exit code (3010) — treated as success, logged as a note, does not block the phase
-- [ ] Automated upgrade path testing (installed version ≠ required version → reinstall) — implemented, not yet exercised against a real prior install
-- [ ] Verify downloaded MSI integrity (SHA256 against Node.js's published `SHASUMS256.txt`) before executing it
+- [ ] Automated upgrade path testing — decision table and all three gates covered by `tools\test-delta-node-version-policy.ps1` (stubbed detection/msiexec) and a live read-only plan check against a real 24.19.0 install; a real MSI upgrade run (v1.0.11 → v1.0.14) is still pending approval
+- [x] Verify MSI integrity (SHA-256 against Node.js's published `SHASUMS256.txt`, `NODE_SHA256`, mandatory) before executing it — cached, reused and downloaded copies alike (v1.0.14)
 - [ ] End-to-end run against a real Windows Server 2022 target (tracked in [07](07-windows-poc.md), not duplicated here)
 
 **Implementation notes:**
 
 - `Stop-Setup` + a single top-level `try/catch` own all error formatting and the process exit code — no function calls `exit` directly, which matters once this becomes one call among several in the full orchestration sequence.
 - Elevation is checked lazily, only when an install is actually about to happen — a non-admin operator can still run the script when Node.js is already correct.
+- **Baseline, not exact match (v1.0.14).** The decision is pure (`Get-DeltaNodeRuntimeAssessment`, `Resolve-DeltaNodeRuntimeOutcome` in `lib\DeltaInstaller.Common.ps1`) and shared by all three gates through `Get-DeltaNodeRuntimeState`. It runs before `Suspend-DeltaRuntimeForDeployment` (`Resolve-NodeJsRuntimePlan`), so nothing about Node.js stops a running DELTA unless an install will actually happen. The retry helper's opt-in `-ReturnFailure` lets Phase 1 fall back to the existing runtime instead of stopping; PostgreSQL/PostGIS are unchanged.
 - **Bounded automatic retry (shared with Phases 2A/2B):** a transient MSI failure gets exactly one automatic retry via `Invoke-DeltaComponentInstallWithRetry` (`lib\DeltaInstaller.Common.ps1` — attempt cap, numbering, settling delay, and retry messaging live there once; install command, validation, cleanup, and log handling stay per-component). After a non-zero exit code the existing Node.js validation runs first (a usable install is never retried); cleanup before the retry only ever removes a `Program Files\nodejs` directory that provably did not exist before the setup run and contains no `node.exe` — a pre-existing Node.js installation is never touched. Attempt 2 logs to `node-install-attempt2.log` so attempt 1's `node-install.log` survives. Exercised by `tools\test-delta-install-retry.ps1`.
 
 ---

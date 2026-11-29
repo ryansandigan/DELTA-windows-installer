@@ -16,15 +16,30 @@
 | 7 | [No reproducible build — `node_modules` absent](#no-reproducible-build) | Medium | Both | Downstream of Risk 1; resolved together. |
 | 8 | [`scripts/build_binary.*` referenced but not shipped](#referenced-but-missing-build-tooling) | Low | Both | Non-blocking for the documented install/run path; note it if source rebuild is ever attempted from this artifact. |
 | 9 | [`HOSTNAME` not populated on Windows](#hostname-log-field) | Low | Windows | Set `HOSTNAME` explicitly in the service environment if log correlation by host matters. |
-| 10 | [Node.js version unpinned](#node-version-unpinned) | Low | Both | Add an `engines.node` field once a specific Node 24.x build has been validated against this artifact. |
+| 10 | [Node.js version unpinned](#node-version-unpinned) | Low | Both | 🔶 Mitigated at the installer level (Windows, v1.0.14): `NODE_VERSION` is a recommended security baseline. An older Node.js gets an upgrade offer, an equal or newer one is kept, and nothing is ever downgraded. `engines.node` in the artifact remains open. |
 | 11 | [EDB installer has no stable, guaranteed download URL](#edb-installer-has-no-stable-download-url) | Medium | Windows | Verify the URL against the current EDB downloads page before each release of `setup.ps1`; fail loudly and point to the manual page on download failure. |
 | 12 | [EDB installer defaults to a known superuser password if unspecified](#edb-installer-default-superuser-password) | High | Windows | Never invoke the installer without an explicit `--superpassword`; always prompt interactively, never hardcode or silently default. |
 | 13 | [EDB installer exit codes are undocumented beyond `0`](#edb-installer-exit-codes-are-undocumented) | Low | Windows | Treat any non-zero exit code as failure; validate actual post-install state (service, binaries, version) rather than trusting exit-code semantics. |
 | 14 | [PostgreSQL superuser password is exposed via process command line](#postgresql-superuser-password-process-exposure) | Medium | Windows | Documented, accepted limitation of the installer's design; revisit if EDB's `--optionfile` mechanism is verified as a safer alternative. |
 | 15 | [Yarn Classic's 30-second default network timeout](#yarn-network-timeout) | Medium | Both | ✅ Mitigated at the installer level (Windows): `setup.ps1`'s `Invoke-DeltaWebsiteInit` (Phase 3) sets `YARN_NETWORK_TIMEOUT=300000` for the duration of the `init_website.bat` call only. `init_website.bat`/`.sh` are unmodified; a standalone or Linux run still has the underlying gap — see below. |
 | 16 | [Package registry certificate cannot be validated](#package-registry-certificate-validation) | Medium | Both | ✅ Handled at the installer level (Windows): `setup.ps1`'s `Invoke-DeltaWebsiteInit` (Phase 3) detects this specific failure in `init_website.bat`'s output and offers the administrator **one** retry with strict SSL verification disabled, defaulting to No and restoring the previous configuration afterwards. Never applied automatically — see below. |
+| 17 | [Database schema migration and rollback](#database-schema-migration-and-rollback) | High | Windows | ✅ Mitigated at the installer level (v1.0.14): artifact-driven schema gate, a single verified transaction, verified backups before any change, and code never rolled back alone against a changed schema. The residual risks are listed below. |
 
 ---
+
+## Database schema migration and rollback
+
+**Verified.** Installers v1.0.11 through v1.0.13 hard-coded the schema gate at `0.2.3`. That blocked every 0.3.x artifact on a fresh install. An update over a 0.2.3 database said "already current" and would have started 0.3.x code on the old schema.
+
+**Mitigation (v1.0.14):** see [04 — The installer's schema gate](04-database.md#the-installers-schema-gate-v1014-artifact-driven) and [02 — Deployment safety](02-windows-installation.md#deployment-safety-staging-database-preflight-backups-activation).
+
+**Residual risks:**
+
+- **Multi-hop migrations on real customer data** are verified only against the official schema dumps. Data that a step does not expect can still make a step fail. The transaction then rolls back cleanly, but the update does not complete. Rehearse a real backup on a test machine before updating production.
+- **The automatic rollback is file-level only.** It restores the previous application files only while the database is verified unchanged. Once a migration has committed, recovery is either fixing forward or a manual database restore from the verified dump (`RECOVERY.txt`). There are no down-migrations.
+- **Disk space.** The runtime backup includes `node_modules`, and the database dump needs about its own size. The dump's space is checked up front. The runtime copy is not: it fails, and setup stops before deploying.
+- **A future artifact** whose step needs a non-transactional statement (for example `CREATE INDEX CONCURRENTLY`) will fail and roll back under `--single-transaction`. It needs an installer change, deliberately: it does not half-apply.
+- **The early read-only check** uses the existing `.env` credentials. If they cannot connect, the decision waits until after PostgreSQL is confirmed. That is still before any application file is replaced, but after DELTA has been stopped.
 
 ## No `yarn.lock`
 
@@ -144,6 +159,8 @@ The service is therefore configured with a 30-second `<stoptimeout>` as the ceil
 **Verified**, see [05](05-windows-compatibility-assessment.md#nodejs--packages). No `engines` field constrains which Node.js version is used, on any platform.
 
 **Mitigation:** once a specific Node 24.x build has been run against this artifact and confirmed working (see [07 — Proof of Concept](07-windows-poc.md)), add `engines.node` to `package.json` to prevent silent drift.
+
+**Installer-level mitigation (Windows, v1.0.14):** the installer treats its pinned `NODE_VERSION` as a recommended security *baseline*, not an exact match. A newer Node.js (same or newer major) is kept with at most a warning, an older one is offered the upgrade, and the MSI is SHA-256 verified before it runs — see [02 §Node.js version policy](02-windows-installation.md#nodejs-version-policy). This reduces drift without the earlier exact-match rule, whose side effect was an MSI 1603 failure on any machine with a newer Node.js. It does not replace `engines.node`: the artifact still declares no supported range, so a newer major remains unvalidated and is reported as such.
 
 ## EDB installer has no stable download URL
 

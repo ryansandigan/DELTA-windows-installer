@@ -90,6 +90,7 @@ $Script:ProjectRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location)
 # -AppRoot if setup.ps1 supplied it, or by prompting (Read-DeltaAppRoot,
 # defined in the dot-sourced file) if run standalone.
 . (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaInstaller.Common.ps1')
+. (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaDatabaseMigration.ps1')
 
 function Initialize-DeltaDatabase {
     <#
@@ -126,6 +127,16 @@ function Initialize-DeltaDatabase {
     $schemaFile = Join-Path -Path $Script:DeltaRuntimeRoot -ChildPath 'dts_database\dts_db_schema.sql'
     if (-not (Test-Path -LiteralPath $schemaFile)) {
         Stop-Setup "DELTA schema file not found: $schemaFile"
+    }
+
+    # Installer v1.0.14: the schema version a fresh database must land on is
+    # the artifact's own seed (lib\DeltaDatabaseMigration.ps1), and the
+    # artifact's contract must be valid before a database is created from
+    # it - otherwise the follow-up migration check would refuse a database
+    # this script had just created.
+    $contract = Get-DeltaArtifactSchemaContract -RuntimeDirectory $Script:DeltaRuntimeRoot
+    if (-not $contract.IsValid) {
+        Stop-Setup "The DELTA runtime at $($Script:DeltaRuntimeRoot) does not carry a valid database contract, so no database was created:`n$(Format-DeltaSchemaContractErrors -Contract $contract)"
     }
 
     # setup.ps1's own Complete-DatabaseSetup already checks this before
@@ -177,6 +188,9 @@ function Initialize-DeltaDatabase {
         $versionLine = $versionOutput | Select-Object -First 1
         if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($versionLine)) {
             Stop-Setup "Post-import validation failed: could not read dts_system_info.version_no. $(($versionOutput | Out-String).Trim())"
+        }
+        if ($versionLine.Trim() -ne $contract.TargetSchemaVersion) {
+            Stop-Setup "Post-import validation failed: the restored schema is at version '$($versionLine.Trim())', but the artifact's contract declares $($contract.TargetSchemaVersion)."
         }
 
         $postgisOutput = & $psqlExe -h $PostgresHost -p $Port -U $Username -d $DatabaseName --tuples-only --no-align -c 'SELECT PostGIS_Full_Version();' 2>&1

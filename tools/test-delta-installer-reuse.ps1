@@ -143,6 +143,12 @@ function Stop-Setup {
     throw "STOP-SETUP: $Message"
 }
 
+# Get-NodeInstaller verifies NODE_SHA256 on every path since v1.0.14. This
+# suite feeds it arbitrary payloads to test caching/reuse mechanics only, so
+# the digest is stubbed to "matches"; the checksum behaviour itself is
+# covered by tools\test-delta-node-version-policy.ps1.
+function Test-DeltaNodeInstallerChecksum { param([Parameter(Mandatory)][string]$Path) return $true }
+
 # Configuration the extracted functions read. Filenames mirror the shipped
 # pins closely enough to be realistic; nothing here changes a real pin.
 $Script:InstallerConfig = @{

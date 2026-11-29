@@ -374,6 +374,14 @@ function Invoke-DeltaComponentInstallWithRetry {
       count and points at the installer logs - and never includes
       passwords or installer command lines ($FailureLogHint must follow
       the same rule).
+
+      -ReturnFailure (opt-in; Node.js only today) changes ONLY the
+      exhausted-attempts ending: instead of Stop-Setup, the same failure
+      message is written as a detail line and $false is returned ($true on
+      success). For a caller that has a legitimate fallback - Node.js keeps
+      an existing, still-usable runtime when an upgrade fails - and must
+      decide for itself whether the failure is fatal. Without the switch
+      nothing is returned and the failure is fatal, exactly as before.
     #>
     param(
         [Parameter(Mandatory)][string]$ComponentName,
@@ -383,7 +391,8 @@ function Invoke-DeltaComponentInstallWithRetry {
         [int[]]$SuccessExitCodes = @(0),
         [int]$MaxAttempts = 2,
         [int]$RetryDelaySeconds = 5,
-        [string]$FailureLogHint
+        [string]$FailureLogHint,
+        [switch]$ReturnFailure
     )
 
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
@@ -393,6 +402,7 @@ function Invoke-DeltaComponentInstallWithRetry {
             if ($attempt -gt 1) {
                 Write-Success '    Retry completed successfully.'
             }
+            if ($ReturnFailure) { return $true }
             return
         }
 
@@ -402,6 +412,7 @@ function Invoke-DeltaComponentInstallWithRetry {
         Write-Detail "Checking whether $ComponentName is nevertheless installed and usable..."
         if (& $TestComponentUsable) {
             Write-Detail "$ComponentName validated successfully despite the installer exit code - continuing without retry."
+            if ($ReturnFailure) { return $true }
             return
         }
 
@@ -421,6 +432,10 @@ function Invoke-DeltaComponentInstallWithRetry {
     $failureMessage = "$ComponentName installation failed after $MaxAttempts attempts. See the installer logs for details."
     if ($FailureLogHint) {
         $failureMessage = "$failureMessage $FailureLogHint"
+    }
+    if ($ReturnFailure) {
+        Write-Detail $failureMessage
+        return $false
     }
     Stop-Setup $failureMessage
 }
@@ -2118,6 +2133,326 @@ function Get-InstalledNodeVersion {
 }
 
 # ---------------------------------------------------------------------------
+# Node.js version policy (installer v1.0.14)
+#
+# NODE_VERSION in .env.installer is the RECOMMENDED SECURITY BASELINE - the
+# version this installer ships and installs when it installs anything - not
+# a mandatory exact match. The rules, in one place, so setup.ps1's three
+# Node.js gates (idempotency check, retry usability test, post-install
+# validation) cannot drift apart again:
+#
+#   - Never downgrade. An equal or newer 24.x is kept as-is; a different,
+#     NEWER major is kept with a non-blocking "not validated" warning. The
+#     MSI is never run against either (running the older MSI over a newer
+#     registered Node is exactly what produced the MSI 1603 failure).
+#   - Older (same major below the baseline, or an older major): warn and
+#     OFFER the upgrade. Declining continues the installation.
+#   - No usable Node (absent, or present but `node -v` gives nothing
+#     parseable): install the baseline.
+#   - Setup stops only when, after everything, no usable Node.js runtime
+#     exists - never because of a version number alone.
+#
+# Both decision functions are PURE: no process spawns, no filesystem, no
+# console. Detection (Find-NodeExecutable / Get-InstalledNodeVersion) and
+# prompting stay at the call site, which is what makes the whole decision
+# table unit-testable (tools\test-delta-node-version-policy.ps1). Same
+# precedent as Resolve-DeltaServiceRepairPlan.
+# ---------------------------------------------------------------------------
+
+function ConvertTo-DeltaNodeVersion {
+    <#
+      Parses Node.js version text - "v24.22.3", "24.22.3", either with
+      surrounding whitespace, or a pre-release/build suffix such as
+      "v25.0.0-nightly20261101" - into a [pscustomobject] with Version
+      ([version], Major.Minor.Build), Major ([int]), IsPrerelease ([bool])
+      and Text (the normalised "24.22.3[-suffix]" form, no leading "v").
+
+      Returns $null for anything else (empty, $null, "v24", "24.x",
+      garbage). The one parser every Node.js gate uses, so "what version is
+      this" cannot mean two different things in two places.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$VersionText)
+
+    if ([string]::IsNullOrWhiteSpace($VersionText)) {
+        return $null
+    }
+
+    $match = [regex]::Match($VersionText.Trim(), '^[vV]?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:([-+])([0-9A-Za-z.\-+]+))?$')
+    if (-not $match.Success) {
+        return $null
+    }
+
+    $major = [int]$match.Groups[1].Value
+    $minor = [int]$match.Groups[2].Value
+    $patch = [int]$match.Groups[3].Value
+    # Only a "-" suffix is a SemVer pre-release; "+" is build metadata,
+    # which carries no ordering meaning.
+    $isPrerelease = ($match.Groups[4].Success -and $match.Groups[4].Value -eq '-')
+
+    return [pscustomobject]@{
+        Version      = [version]::new($major, $minor, $patch)
+        Major        = $major
+        IsPrerelease = $isPrerelease
+        Text         = $VersionText.Trim().TrimStart('v', 'V')
+    }
+}
+
+function Compare-DeltaNodeVersion {
+    <#
+      -1 / 0 / 1 for $Left below / equal to / above $Right (both from
+      ConvertTo-DeltaNodeVersion). A pre-release sorts BELOW the release
+      with the same numbers (24.22.3-rc.1 < 24.22.3), per SemVer, so an
+      rc of the baseline never counts as having the baseline.
+    #>
+    param(
+        [Parameter(Mandatory)]$Left,
+        [Parameter(Mandatory)]$Right
+    )
+
+    $cmp = $Left.Version.CompareTo($Right.Version)
+    if ($cmp -ne 0) {
+        return [Math]::Sign($cmp)
+    }
+    if ($Left.IsPrerelease -and -not $Right.IsPrerelease) { return -1 }
+    if ($Right.IsPrerelease -and -not $Left.IsPrerelease) { return 1 }
+    return 0
+}
+
+function Get-DeltaNodeRuntimeAssessment {
+    <#
+      Classifies a detected Node.js runtime against the pinned baseline.
+      PURE - see the section header above.
+
+        -BaselineVersion   NODE_VERSION (must parse; a malformed pin is a
+                           configuration fault and throws).
+        -NodeFound         whether Find-NodeExecutable resolved a node.exe.
+        -DetectedVersion   Get-InstalledNodeVersion's result ($null when it
+                           could not run node.exe or got no output).
+
+      Returns [pscustomobject]:
+        Classification  Missing | Unusable | Current | Newer | NewerMajor |
+                        Outdated | OlderMajor
+        Usable          a runnable node.exe reporting a parseable version
+        MeetsBaseline   Usable AND at or above the baseline (any major)
+        Action          Install      - nothing usable; install the baseline
+                        Keep         - leave it alone, no MSI
+                        OfferUpgrade - ask; a "no" keeps the existing one
+        Warnings        string[] of non-blocking operator warnings
+        Detected / Baseline   the parsed versions (Detected may be $null)
+
+      Decision table:
+        not found                          -> Missing,    Install
+        found, version unreadable/garbage  -> Unusable,   Install
+        == baseline                        -> Current,    Keep
+        >  baseline, same major            -> Newer,      Keep
+        major > baseline major             -> NewerMajor, Keep + warning
+        <  baseline, same major            -> Outdated,   OfferUpgrade + warning
+        major < baseline major             -> OlderMajor, OfferUpgrade + warning
+    #>
+    param(
+        [Parameter(Mandatory)][string]$BaselineVersion,
+        [Parameter(Mandatory)][bool]$NodeFound,
+        [AllowNull()][AllowEmptyString()][string]$DetectedVersion
+    )
+
+    $baseline = ConvertTo-DeltaNodeVersion -VersionText $BaselineVersion
+    if (-not $baseline -or $baseline.IsPrerelease) {
+        throw "NODE_VERSION '$BaselineVersion' in .env.installer is not a valid Node.js release version (expected MAJOR.MINOR.PATCH, e.g. 24.22.3)."
+    }
+
+    $detected = $null
+    if ($NodeFound) {
+        $detected = ConvertTo-DeltaNodeVersion -VersionText $DetectedVersion
+    }
+
+    $result = [ordered]@{
+        Classification = $null
+        Usable         = $false
+        MeetsBaseline  = $false
+        Action         = $null
+        Warnings       = @()
+        Detected       = $detected
+        Baseline       = $baseline
+    }
+
+    if (-not $NodeFound) {
+        $result.Classification = 'Missing'
+        $result.Action         = 'Install'
+        return [pscustomobject]$result
+    }
+
+    if (-not $detected) {
+        $result.Classification = 'Unusable'
+        $result.Action         = 'Install'
+        $shown = if ([string]::IsNullOrWhiteSpace($DetectedVersion)) { 'no output' } else { "'$DetectedVersion'" }
+        $result.Warnings       = @("A node.exe was found, but 'node -v' returned $shown - the existing Node.js runtime is not usable.")
+        return [pscustomobject]$result
+    }
+
+    $result.Usable = $true
+    $baselineText  = "v$($baseline.Text)"
+    $detectedText  = "v$($detected.Text)"
+
+    if ($detected.Major -gt $baseline.Major) {
+        $result.Classification = 'NewerMajor'
+        $result.MeetsBaseline  = $true
+        $result.Action         = 'Keep'
+        $result.Warnings       = @("Node.js $detectedText is a newer major version than the validated Node.js $($baseline.Major).x baseline ($baselineText). It is kept (this installer never downgrades), but DELTA has not been validated on Node.js $($detected.Major).x.")
+        return [pscustomobject]$result
+    }
+
+    if ($detected.Major -lt $baseline.Major) {
+        $result.Classification = 'OlderMajor'
+        $result.Action         = 'OfferUpgrade'
+        $result.Warnings       = @("Node.js $detectedText is an older major version than the recommended security baseline ($baselineText). DELTA has not been validated on Node.js $($detected.Major).x, and it may be missing security fixes.")
+        return [pscustomobject]$result
+    }
+
+    $cmp = Compare-DeltaNodeVersion -Left $detected -Right $baseline
+    if ($cmp -eq 0) {
+        $result.Classification = 'Current'
+        $result.MeetsBaseline  = $true
+        $result.Action         = 'Keep'
+    }
+    elseif ($cmp -gt 0) {
+        $result.Classification = 'Newer'
+        $result.MeetsBaseline  = $true
+        $result.Action         = 'Keep'
+    }
+    else {
+        $result.Classification = 'Outdated'
+        $result.Action         = 'OfferUpgrade'
+        $result.Warnings       = @("Node.js $detectedText is older than the recommended security baseline ($baselineText) and may be missing security fixes.")
+    }
+
+    if ($detected.IsPrerelease) {
+        $result.Warnings += "Node.js $detectedText is a pre-release build."
+    }
+
+    return [pscustomobject]$result
+}
+
+function Resolve-DeltaNodeRuntimeOutcome {
+    <#
+      The final Node.js decision for one setup run, after the operator's
+      choice and any install attempt. PURE - see the section header above.
+
+        -Before        Get-DeltaNodeRuntimeAssessment of the runtime found
+                       BEFORE anything was installed.
+        -After         the same assessment re-run on what resolves NOW
+                       (after the install attempt, or simply re-detected
+                       when nothing was attempted).
+        -InstallResult NotAttempted     - Keep, or nothing needed
+                       Declined         - operator said no to the upgrade
+                       ChecksumMismatch - the MSI failed SHA-256 (not run)
+                       DownloadFailed   - no MSI could be obtained (not run)
+                       Failed           - the MSI ran and every attempt failed
+                       Succeeded        - the MSI reported success
+
+      Returns [pscustomobject]:
+        Continue   $true unless no usable runtime exists afterwards
+        Status     Kept | Installed | Upgraded | KeptAfterDecline |
+                   KeptAfterFailedUpgrade | Blocked
+        Message    one-line description, never claiming an upgrade that the
+                   re-detected version does not show
+        Warnings   string[] (non-blocking)
+
+      An upgrade only "succeeded" if $After reports a version at or above
+      the baseline. An MSI exit code of 0 that leaves the old runtime
+      resolving first (a second Node.js earlier on PATH, say) is reported
+      as a failed upgrade with the existing runtime kept - never as a
+      success.
+    #>
+    param(
+        [Parameter(Mandatory)]$Before,
+        [Parameter(Mandatory)]$After,
+        [Parameter(Mandatory)][ValidateSet('NotAttempted', 'Declined', 'ChecksumMismatch', 'DownloadFailed', 'Failed', 'Succeeded')][string]$InstallResult
+    )
+
+    $baselineText = "v$($After.Baseline.Text)"
+    $afterText    = if ($After.Detected) { "v$($After.Detected.Text)" } else { $null }
+    $warnings     = @($After.Warnings)
+
+    if (-not $After.Usable) {
+        $why = switch ($InstallResult) {
+            'ChecksumMismatch' { "the Node.js $baselineText installer failed SHA-256 verification and was not run" }
+            'DownloadFailed'   { "the Node.js $baselineText installer could not be obtained" }
+            'Failed'           { "the Node.js $baselineText installation failed" }
+            'Succeeded'        { "the Node.js $baselineText installer reported success, but no usable node.exe resolves afterwards" }
+            'Declined'         { 'the upgrade was declined' }
+            default            { 'no installation was attempted' }
+        }
+        return [pscustomobject]@{
+            Continue = $false
+            Status   = 'Blocked'
+            Message  = "No usable Node.js runtime is available: $why."
+            Warnings = $warnings
+        }
+    }
+
+    $outcome = {
+        param([string]$Status, [string]$Message, [string[]]$Extra)
+        [pscustomobject]@{
+            Continue = $true
+            Status   = $Status
+            Message  = $Message
+            Warnings = @($warnings) + @($Extra | Where-Object { $_ })
+        }
+    }
+
+    # The MSI ran. It counts as an install/upgrade ONLY if the runtime
+    # that resolves now meets the baseline and the one before did not.
+    if ($InstallResult -in @('Succeeded', 'Failed') -and $After.MeetsBaseline -and -not $Before.MeetsBaseline) {
+        $note = if ($InstallResult -eq 'Failed') { ' (the installer reported failure, but the runtime validated)' } else { '' }
+        if ($Before.Usable) {
+            return & $outcome 'Upgraded' "Node.js upgraded from v$($Before.Detected.Text) to $afterText$note."
+        }
+        return & $outcome 'Installed' "Node.js $afterText installed$note."
+    }
+
+    if ($After.MeetsBaseline) {
+        # Nothing this run did changed the runtime, and what resolves is
+        # already at/above the baseline (the normal Keep case).
+        return & $outcome 'Kept' "Node.js $afterText is kept."
+    }
+
+    if ($InstallResult -eq 'Declined') {
+        return & $outcome 'KeptAfterDecline' "Node.js $afterText is kept (upgrade declined)." `
+            "The Node.js upgrade to $baselineText was declined. Continuing with Node.js $afterText; re-run setup to upgrade later."
+    }
+
+    if ($InstallResult -eq 'NotAttempted') {
+        return & $outcome 'Kept' "Node.js $afterText is kept."
+    }
+
+    $reason = switch ($InstallResult) {
+        'ChecksumMismatch' { 'the installer failed SHA-256 verification and was not run' }
+        'DownloadFailed'   { 'the installer could not be obtained' }
+        'Failed'           { 'the installer failed' }
+        default            { "the installer reported success, but Node.js $afterText still resolves first" }
+    }
+    return & $outcome 'KeptAfterFailedUpgrade' "Node.js $afterText is kept; the upgrade to $baselineText did not take effect." `
+        "The Node.js upgrade to $baselineText did NOT take effect: $reason. Continuing with the existing Node.js $afterText."
+}
+
+function Test-DeltaFileSha256 {
+    <#
+      $true when $Path exists and its SHA-256 equals $ExpectedSha256
+      (case-insensitive hex). $false for a missing file or a mismatch -
+      never throws for either, so callers decide what a mismatch means.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$ExpectedSha256
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return ($actual.ToUpperInvariant() -eq $ExpectedSha256.Trim().ToUpperInvariant())
+}
+
+# ---------------------------------------------------------------------------
 # Credential handling
 # ---------------------------------------------------------------------------
 
@@ -2313,7 +2648,7 @@ function Resolve-DeltaWebsiteDomain {
     Write-Host 'Examples:'
     Write-Host ''
     Write-Host '    delta.example.org'
-    Write-Host '    delta.ncscm.gov.jo'
+    Write-Host '    delta.example.gov'
     Write-Host ''
     Write-Host "Leave blank to use $DefaultDomain."
     Write-Host ''
@@ -4128,7 +4463,7 @@ function Find-DeltaReusableInstaller {
           reasoning (setup-nginx.ps1): the whole point of pinning a version
           is that the pinned file is what gets installed, so a
           node-v22.*.msi left in a neighbouring cache must never satisfy a
-          request for node-v24.18.0-x64.msi.
+          request for node-v24.22.3-x64.msi.
         - ONE level down, on both sides: the parent is listed non-recursively,
           and only <sibling>\<cache>\<file> is probed. Nothing scans the drive.
         - The caller's own installer directory is excluded, so the file that

@@ -189,7 +189,7 @@ $syncCases = @(
     }
     [PSCustomObject]@{
         Name         = 'Real deployment domain survives the port move'
-        CurrentValue = 'https://delta.ncscm.gov.jo'; PreviousPort = 3000; NewPort = 3001; Expected = $null
+        CurrentValue = 'https://delta.example.gov'; PreviousPort = 3000; NewPort = 3001; Expected = $null
     }
     [PSCustomObject]@{
         Name         = 'https on localhost is a TLS front, not our default'
@@ -339,12 +339,12 @@ Write-TestGroup '5. Update/reinstall preservation'
 # default can never reach an installed deployment.
 $installedLines = @(
     '# Base URL for the application (used for links in emails, etc.)'
-    'PUBLIC_URL="https://delta.ncscm.gov.jo"'
+    'PUBLIC_URL="https://delta.example.gov"'
     'NODE_ENV="production"'
     'PORT="3001"'
     'DATABASE_URL="postgresql://delta:old@localhost:5432/delta_db"'
     'SESSION_SECRET="operator-chosen-secret" # should be random string for production'
-    "EMAIL_FROM='`"DELTA`" <no-reply@ncscm.gov.jo>'"
+    "EMAIL_FROM='`"DELTA`" <no-reply@example.gov>'"
 )
 $upgradedLines = Update-ManagedEnvironmentLines -SourceLines $installedLines -ManagedValues ([ordered]@{
     DATABASE_URL = 'postgresql://delta:new@localhost:5432/delta_db'
@@ -352,7 +352,7 @@ $upgradedLines = Update-ManagedEnvironmentLines -SourceLines $installedLines -Ma
 $upgradedEnvPath = New-TestEnvFile -Lines $upgradedLines
 
 Assert-Equal -Name 'Upgrade preserves the customized PUBLIC_URL' `
-    -Expected 'https://delta.ncscm.gov.jo' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PUBLIC_URL')
+    -Expected 'https://delta.example.gov' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PUBLIC_URL')
 
 Assert-Equal -Name 'Upgrade preserves the existing PORT' `
     -Expected '3001' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PORT')
@@ -369,7 +369,7 @@ Assert-Equal -Name 'Upgrade preserves an operator SESSION_SECRET and its inline 
 Invoke-PortChange -Path $upgradedEnvPath -PreviousPort 3001 -NewPort 3002 | Out-Null
 
 Assert-Equal -Name 'A later port move still preserves the customized PUBLIC_URL' `
-    -Expected 'https://delta.ncscm.gov.jo' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PUBLIC_URL')
+    -Expected 'https://delta.example.gov' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PUBLIC_URL')
 
 Assert-Equal -Name 'A later port move does update PORT' `
     -Expected '3002' -Actual (Get-EnvFileValue -Path $upgradedEnvPath -Key 'PORT')
