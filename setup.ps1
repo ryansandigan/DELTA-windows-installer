@@ -835,6 +835,30 @@ function Compare-DeltaLooseVersion {
     return $l.CompareTo($r)
 }
 
+function Resolve-DeltaTargetRuntime {
+    <#
+      Pure. The runtime version this run would actually deploy - the same
+      rule Update-DeltaRuntimeArtifact applies when it stages the artifact:
+      a latest release that is NEWER than the bundled runtime is downloaded
+      (after approval); otherwise the bundled runtime is kept. The first
+      screen therefore never shows, approves or compares against a version
+      lower than the one that will be staged (never downgrade).
+
+      Source: 'Latest' | 'Bundled' | 'Ambiguous' (both known, but they
+      cannot be compared - fail closed: no version is guessed) | $null
+      (neither known).
+    #>
+    param([AllowNull()][string]$LatestVersion, [AllowNull()][string]$BundledVersion)
+
+    if (-not $LatestVersion -and -not $BundledVersion) { return [pscustomobject]@{ Version = $null; Source = $null } }
+    if (-not $LatestVersion)  { return [pscustomobject]@{ Version = $BundledVersion; Source = 'Bundled' } }
+    if (-not $BundledVersion) { return [pscustomobject]@{ Version = $LatestVersion; Source = 'Latest' } }
+    $cmp = Compare-DeltaLooseVersion -Left $LatestVersion -Right $BundledVersion
+    if ($null -eq $cmp) { return [pscustomobject]@{ Version = $null; Source = 'Ambiguous' } }
+    if ($cmp -gt 0)     { return [pscustomobject]@{ Version = $LatestVersion; Source = 'Latest' } }
+    return [pscustomobject]@{ Version = $BundledVersion; Source = 'Bundled' }
+}
+
 function Resolve-DeltaInstallationState {
     <#
       Pure. Classifies the facts and proposes at most ONE operation.
@@ -863,13 +887,15 @@ function Resolve-DeltaInstallationState {
 
     $findings = New-Object System.Collections.Generic.List[string]
     $reasons  = New-Object System.Collections.Generic.List[string]
-    $target   = if ($Facts.LatestVersion) { $Facts.LatestVersion } else { $Facts.BundledVersion }
+    $targetInfo = Resolve-DeltaTargetRuntime -LatestVersion $Facts.LatestVersion -BundledVersion $Facts.BundledVersion
+    $target   = $targetInfo.Version
     $result = { param($state, $proposal)
         [pscustomobject]@{
             State          = $state
             Proposal       = $proposal
             AppRoot        = $Facts.AppRoot
             TargetVersion  = $target
+            TargetSource   = $targetInfo.Source
             UpdateReasons  = $reasons.ToArray()
             Findings       = $findings.ToArray()
             LaunchMode     = if ($Facts.ServiceInstalled) { 'Windows service' } elseif ($Facts.AppRootExists) { 'Legacy (no Windows service)' } else { $null }
@@ -908,9 +934,19 @@ function Resolve-DeltaInstallationState {
         return (& $result 'Incomplete' 'Review')
     }
 
+    # Fail closed: when the latest release and the bundled runtime cannot be
+    # compared, no target is guessed and no operation is proposed.
+    if ($targetInfo.Source -eq 'Ambiguous') {
+        $findings.Add("The target runtime cannot be determined: the latest release '$($Facts.LatestVersion)' and the bundled runtime '$($Facts.BundledVersion)' cannot be compared as versions.")
+        return (& $result 'Ambiguous' 'Review')
+    }
+
     # Complete deployment. Newer than what this installer would deploy?
+    # The bundled artifact's schema is known now only when the bundled
+    # runtime is the target; a newer latest release's schema is read from
+    # its artifact and verified before anything changes.
     $runtimeCmp = Compare-DeltaLooseVersion -Left $Facts.DeployedVersion -Right $target
-    $schemaCmp  = if ($Facts.LatestVersion) { $null } else { Compare-DeltaLooseVersion -Left $Facts.DatabaseVersion -Right $Facts.BundledSchema }
+    $schemaCmp  = if ($targetInfo.Source -eq 'Bundled') { Compare-DeltaLooseVersion -Left $Facts.DatabaseVersion -Right $Facts.BundledSchema } else { $null }
     if ($runtimeCmp -eq 1 -or $schemaCmp -eq 1) {
         if ($runtimeCmp -eq 1) { $findings.Add("The deployed runtime $($Facts.DeployedVersion) is newer than $target, the runtime this installer would deploy.") }
         if ($schemaCmp -eq 1)  { $findings.Add("The database schema $($Facts.DatabaseVersion) is newer than $($Facts.BundledSchema), the schema this installer's artifact targets.") }
@@ -958,10 +994,13 @@ function Show-DeltaInstallationAssessment {
                               else { "schema $(& $na $Facts.DatabaseVersion '(none)')" }
         $fields['Launch mode'] = "$($Assessment.LaunchMode)$(if ($Facts.RuntimeStatus) { ", $($Facts.RuntimeStatus)" })"
     }
-    $fields['Target runtime'] = if ($Facts.LatestVersion) { "$($Facts.LatestVersion) (latest release$(if ($Facts.BundledVersion -and $Facts.BundledVersion -ne $Facts.LatestVersion) { "; bundled $($Facts.BundledVersion)" }))" }
-                                elseif ($Facts.BundledVersion) { "$($Facts.BundledVersion) (bundled; GitHub not reachable)" }
-                                else { 'unknown (GitHub not reachable, nothing bundled)' }
-    $fields['Target schema'] = if ($Facts.BundledSchema -and -not $Facts.LatestVersion) { $Facts.BundledSchema } else { 'read from the artifact and verified before anything changes' }
+    $fields['Target runtime'] = switch ($Assessment.TargetSource) {
+        'Latest'    { "$($Assessment.TargetVersion) (latest release$(if ($Facts.BundledVersion -and $Facts.BundledVersion -ne $Assessment.TargetVersion) { "; bundled $($Facts.BundledVersion)" }))" }
+        'Bundled'   { if ($Facts.LatestVersion) { if ($Facts.LatestVersion -eq $Assessment.TargetVersion) { "$($Assessment.TargetVersion) (latest release)" } else { "$($Assessment.TargetVersion) (bundled; latest release $($Facts.LatestVersion))" } } else { "$($Assessment.TargetVersion) (bundled; GitHub not reachable)" } }
+        'Ambiguous' { "unknown (latest release $($Facts.LatestVersion) and bundled $($Facts.BundledVersion) cannot be compared)" }
+        default     { 'unknown (GitHub not reachable, nothing bundled)' }
+    }
+    $fields['Target schema'] = if ($Facts.BundledSchema -and $Assessment.TargetSource -eq 'Bundled') { $Facts.BundledSchema } else { 'read from the artifact and verified before anything changes' }
     $fields['State'] = $stateText
 
     Show-ComponentStatus -Name 'DELTA installation check' -Fields $fields
@@ -1091,6 +1130,33 @@ function Show-MainMenu {
             return $false
         }
     }
+}
+
+function Assert-DeltaStagedRuntimeMatchesApproval {
+    <#
+      Runs right after Update-DeltaRuntimeArtifact has staged the artifact
+      in the installer folder and BEFORE anything on the server changes.
+      When the first screen's Update was approved for a specific runtime
+      version, the staged runtime must be exactly that version - otherwise
+      (GitHub unreachable or a different release between the screen and the
+      download, a declined or failed download, an unreadable or unparsable
+      version) setup stops: the operator never gets a runtime they did not
+      approve. Exact string match after a leading v is dropped; anything
+      that is not provably equal fails closed. No approval (fresh install,
+      full installer, management menu): nothing to check - those paths keep
+      their own prompts.
+    #>
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ApprovedVersion,
+        [Parameter(Mandatory)][string]$RuntimeDirectory
+    )
+    if (-not $ApprovedVersion) { return }
+    $staged = Get-DeltaRuntimeLocalVersion -RuntimeDirectory $RuntimeDirectory
+    $norm = { param($v) if ($v) { $v.Trim().TrimStart('v', 'V') } else { $null } }
+    if (-not $staged -or (& $norm $staged) -ne (& $norm $ApprovedVersion)) {
+        Stop-Setup "The staged DELTA runtime is $(if ($staged) { $staged } else { 'unreadable' }), but runtime $ApprovedVersion was approved on the first screen. Nothing on this server was changed. Re-run setup.ps1 to review the update again."
+    }
+    Write-Detail "Staged runtime $staged matches the approved runtime."
 }
 
 function Show-DeltaManagementMenu {
@@ -7641,6 +7707,7 @@ try {
 
     # STAGES the artifact in the installer folder only - nothing deployed.
     Update-DeltaRuntimeArtifact -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory -ProjectRoot $Script:ProjectRoot -ApprovedVersion $Script:DeltaApprovedRuntimeVersion
+    Assert-DeltaStagedRuntimeMatchesApproval -ApprovedVersion $Script:DeltaApprovedRuntimeVersion -RuntimeDirectory $Script:DeltaRuntimeSourceDirectory
 
     # Installer v1.0.14: the staged artifact's database contract is
     # validated before anything on the server changes.

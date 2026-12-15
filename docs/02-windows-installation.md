@@ -116,7 +116,19 @@ Since installer **v1.0.14**, `setup.ps1` no longer asks someone with a normal ex
 - whether DELTA runs as the `DeltaApp` Windows service or in the legacy launch mode (installer v1.0.11 and earlier, with no service);
 - this installer's own artifact, and the latest published runtime.
 
-It then shows what it found and the target versions, together with **one** proposed operation (`Resolve-DeltaInstallationState`):
+It then shows what it found and the target versions, together with **one** proposed operation (`Resolve-DeltaInstallationState`).
+
+The **target runtime** is the version this run would actually stage (`Resolve-DeltaTargetRuntime`). It follows the same rule as `Update-DeltaRuntimeArtifact`, so the screen never shows, approves or compares against a version lower than the one that will be deployed:
+
+| Latest release vs bundled runtime | Target | Shown as |
+|---|---|---|
+| Latest release is newer | latest release (downloaded after approval) | `0.3.5 (latest release; bundled 0.3.4)` |
+| Bundled runtime is newer | bundled runtime; its schema is the target schema | `0.3.4 (bundled; latest release 0.3.3)` |
+| Equal | that version | `0.3.3 (latest release)` |
+| GitHub not reachable | bundled runtime | `0.3.4 (bundled; GitHub not reachable)` |
+| Both known but not comparable as versions | **none**: the state is Ambiguous, with no default operation (fail closed) | `unknown (latest release X and bundled Y cannot be compared)` |
+
+Until this rule (found on the WS2022 test VM, December 2026), a newer bundled runtime was ignored whenever GitHub answered: an installation on the latest release was reported "already current", and a legacy update was approved as `runtime 0.2.3 -> 0.3.3` while 0.3.4 was deployed.
 
 | Detected state | Proposed | Enter means |
 |---|---|---|
@@ -136,7 +148,7 @@ The answers are:
 
 After five unusable answers (which is also what a closed stdin produces), setup exits without changes.
 
-A confirmed Update is not asked again later. Setup uses the detected application directory and the Upgrade lifecycle, and downloads the runtime version that was shown, but only if the latest release is still exactly that version. Every safety gate below still runs. Update and Reinstall chosen from the management menu keep all their original prompts. A database that cannot be reached during detection is shown as "verified before anything changes"; it is never treated as a reason to call the installation broken.
+A confirmed Update is not asked again later. Setup uses the detected application directory and the Upgrade lifecycle, and downloads the runtime version that was shown, but only if the latest release is still exactly that version. Right after staging, before anything on the server changes, `Assert-DeltaStagedRuntimeMatchesApproval` checks that the staged runtime is exactly the approved version (a leading `v` aside). Otherwise, for example when GitHub became unreachable or another release appeared in between, or the version cannot be read, setup stops with nothing changed. Every safety gate below still runs. Update and Reinstall chosen from the management menu keep all their original prompts. A database that cannot be reached during detection is shown as "verified before anything changes"; it is never treated as a reason to call the installation broken.
 ## Deployment safety: staging, database preflight, backups, activation
 
 Since installer **v1.0.14**, an install or update changes nothing on the server until the new runtime artifact, the prerequisites, the existing database and the migration plan have all been checked, and backups have been taken and verified. The order:
@@ -144,6 +156,7 @@ Since installer **v1.0.14**, an install or update changes nothing on the server 
 | # | Step | What changes |
 |---|---|---|
 | 1 | `Update-DeltaRuntimeArtifact` downloads (SHA-256 verified) or keeps the artifact | The artifact is **staged** in the installer folder only. Nothing is deployed yet. |
+| 1a | `Assert-DeltaStagedRuntimeMatchesApproval`: after an approved Update, the staged runtime must be exactly the approved version | Nothing. A mismatch stops setup with DELTA still running. |
 | 2 | `Assert-DeltaStagedArtifactContract` validates the staged artifact's database contract | Nothing. An invalid contract stops setup with DELTA still running. |
 | 3 | `Resolve-NodeJsRuntimePlan` (see above) | Nothing yet. |
 | 4 | `Invoke-DeltaEarlyDatabasePreflight`: read-only. Uses the existing `.env`'s `DATABASE_URL` to read the database's schema and plan against the staged artifact | Nothing. A database the artifact cannot carry (newer, unknown version, broken chain) stops setup **before DELTA is stopped**. If the database cannot be reached here, the check is deferred to step 6. |

@@ -55,7 +55,8 @@ function Import-FunctionFromScript {
 }
 
 $setupPath = Join-Path $Script:RepoRoot 'setup.ps1'
-foreach ($fn in 'Get-DeltaDeployedRuntimeVersion', 'Get-DeltaInstallationFacts', 'Compare-DeltaLooseVersion', 'Resolve-DeltaInstallationState',
+foreach ($fn in 'Get-DeltaDeployedRuntimeVersion', 'Get-DeltaInstallationFacts', 'Compare-DeltaLooseVersion', 'Resolve-DeltaTargetRuntime', 'Resolve-DeltaInstallationState',
+                'Assert-DeltaStagedRuntimeMatchesApproval',
                 'Show-DeltaInstallationAssessment', 'Read-DeltaProposedOperationChoice', 'Show-MainMenu', 'Show-ComponentStatus',
                 'Resolve-DeltaAppRoot', 'Resolve-ExistingDeltaDeployment', 'Get-ExistingDeltaDeploymentItems') {
     . ([scriptblock]::Create((Import-FunctionFromScript -Path $setupPath -FunctionName $fn)))
@@ -131,6 +132,33 @@ $a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ ServiceHealthy = $
 Assert-True  -Name 'A. current + damaged service: repair pointed at, not an update' -Condition (($a.Findings -join ' ') -match 'needs repair')
 $a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ RegistryInstallPath = 'D:\DELTA'; AppRoot = 'D:\DELTA' })
 Assert-True  -Name 'A. ambiguous: both locations are named' -Condition (($a.Findings -join ' ') -match 'D:\\DELTA' -and ($a.Findings -join ' ') -match 'C:\\DELTA')
+
+# A2. Target runtime = what would actually be staged: never a version lower
+#     than the bundled runtime (WS2022 VM run 20261215-164804: latest release
+#     0.3.3, bundled 0.3.4 -> "already current" on 0.3.3, and "0.2.3 -> 0.3.3"
+#     approved on the legacy install while 0.3.4 was deployed).
+$b034 = @{ LatestVersion = '0.3.3'; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' }
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set $b034)
+Assert-True  -Name 'A2. bundled 0.3.4 newer than latest 0.3.3, deployed 0.3.3: UpdateAvailable / Update' -Condition ($a.State -eq 'UpdateAvailable' -and $a.Proposal -eq 'Update')
+Assert-True  -Name 'A2. bundled newer: target 0.3.4 from the bundled runtime' -Condition ($a.TargetVersion -eq '0.3.4' -and $a.TargetSource -eq 'Bundled')
+Assert-True  -Name 'A2. bundled newer: runtime 0.3.3 -> 0.3.4 and schema 0.3.3 -> 0.3.4 shown' -Condition ((($a.UpdateReasons -join ' | ') -match 'runtime 0\.3\.3 -> 0\.3\.4') -and (($a.UpdateReasons -join ' | ') -match 'database schema 0\.3\.3 -> 0\.3\.4'))
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set ($b034 + @{ DeployedVersion = '0.3.4'; DatabaseVersion = '0.3.4' }))
+Assert-True  -Name 'A2. deployed 0.3.4 = bundled, latest 0.3.3: Current, not NewerThanInstaller' -Condition ($a.State -eq 'Current' -and $a.Proposal -eq 'Manage')
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set ($legacyBase + $b034))
+Assert-True  -Name 'A2. legacy 0.2.3, latest 0.3.3, bundled 0.3.4: target 0.3.4, runtime 0.2.3 -> 0.3.4' -Condition ($a.State -eq 'UpdateAvailable' -and $a.TargetVersion -eq '0.3.4' -and (($a.UpdateReasons -join ' | ') -match 'runtime 0\.2\.3 -> 0\.3\.4') -and (($a.UpdateReasons -join ' | ') -notmatch '-> 0\.3\.3'))
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ LatestVersion = '0.3.5'; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' })
+Assert-True  -Name 'A2. latest 0.3.5 newer than bundled 0.3.4: target 0.3.5 from the latest release (unchanged)' -Condition ($a.TargetVersion -eq '0.3.5' -and $a.TargetSource -eq 'Latest' -and (($a.UpdateReasons -join ' | ') -match 'runtime 0\.3\.3 -> 0\.3\.5'))
+Assert-True  -Name 'A2. latest newer: bundled schema is not used as the target schema' -Condition (($a.UpdateReasons -join ' | ') -notmatch 'database schema')
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ LatestVersion = $null; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' })
+Assert-True  -Name 'A2. GitHub unreachable: bundled 0.3.4 is the target (unchanged)' -Condition ($a.TargetVersion -eq '0.3.4' -and $a.TargetSource -eq 'Bundled' -and $a.State -eq 'UpdateAvailable')
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ LatestVersion = 'v0.3.3'; BundledVersion = '0.3.3'; BundledSchema = '0.3.3' })
+Assert-True  -Name 'A2. latest = bundled: Current' -Condition ($a.State -eq 'Current' -and $a.TargetVersion -eq '0.3.3')
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ LatestVersion = 'nightly'; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' })
+Assert-True  -Name 'A2. latest and bundled cannot be compared: fail closed (Ambiguous / Review, no target)' -Condition ($a.State -eq 'Ambiguous' -and $a.Proposal -eq 'Review' -and -not $a.TargetVersion -and (($a.Findings -join ' ') -match 'cannot be compared'))
+$a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ RegistryPresent = $false; RegistryInstallPath = $null; RegistryVersion = $null; RegistryPathExists = $false; LegacyEnvPresent = $false; LegacyItemsPresent = $false; AppRoot = $null; AppRootExists = $false; LatestVersion = '0.3.3'; BundledVersion = '0.3.4' })
+Assert-True  -Name 'A2. fresh machine: target is the bundled 0.3.4 when it is newer' -Condition ($a.State -eq 'Fresh' -and $a.TargetVersion -eq '0.3.4')
+$t = Resolve-DeltaTargetRuntime -LatestVersion $null -BundledVersion $null
+Assert-True  -Name 'A2. nothing known: no target, no source' -Condition (-not $t.Version -and -not $t.Source)
 
 # ---------------------------------------------------------------------------
 # B. Facts gathering against real sandbox directories
@@ -226,6 +254,14 @@ Assert-True -Name 'C. five invalid answers: exit without changes' -Condition ($r
 $r = Invoke-Menu -Facts $legacyFacts -Answers @()
 Assert-True -Name 'C. closed stdin: exit without changes' -Condition ($r -eq $false -and -not $Script:DeltaApprovedOperation)
 
+$r = Invoke-Menu -Facts (New-Facts -Set ($legacyBase + $b034)) -Answers 'Y'
+Assert-True -Name 'C. bundled newer than latest: screen shows "0.3.4 (bundled; latest release 0.3.3)" and the bundled schema' -Condition ((($Script:Console -join "`n") -match '0\.3\.4 \(bundled; latest release 0\.3\.3\)') -and (($Script:Console -join "`n") -match 'Target schema\s*:\s*0\.3\.4'))
+Assert-True -Name 'C. bundled newer + Y: the approved runtime is 0.3.4, never 0.3.3' -Condition ($r -eq $true -and $Script:DeltaApprovedRuntimeVersion -eq '0.3.4')
+$r = Invoke-Menu -Facts (New-Facts -Set $b034) -Answers 'Y'
+Assert-True -Name 'C. current 0.3.3 with bundled 0.3.4: Update is offered (not "already current")' -Condition ($r -eq $true -and $Script:DeltaApprovedOperation -eq 'Update' -and ($Script:Console -join "`n") -notmatch 'already current')
+$r = Invoke-Menu -Facts (New-Facts -Set @{ LatestVersion = 'nightly'; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' }) -Answers 'Y', '', 'N'
+Assert-True -Name 'C. versions cannot be compared: screen says so, nothing is approved' -Condition ($r -eq $false -and -not $Script:DeltaApprovedOperation -and (($Script:Console -join "`n") -match 'unknown \(latest release nightly and bundled 0\.3\.4 cannot be compared\)'))
+
 $fresh = New-Facts -Set @{ RegistryPresent = $false; RegistryInstallPath = $null; RegistryVersion = $null; RegistryPathExists = $false; LegacyEnvPresent = $false; LegacyItemsPresent = $false; AppRoot = $null; AppRootExists = $false }
 $r = Invoke-Menu -Facts $fresh -Answers 'Y'
 Assert-True -Name 'C. fresh + Y: Install approved, no directory pre-approved (still asked)' -Condition ($r -eq $true -and $Script:DeltaApprovedOperation -eq 'Install' -and -not $Script:DeltaApprovedAppRoot)
@@ -297,12 +333,35 @@ Assert-True -Name 'D. latest differs from what was approved: asked as before' -C
 Update-DeltaRuntimeArtifact -RuntimeDirectory $bundled -ProjectRoot $Script:Sandbox
 Assert-True -Name 'D. no approval: asked as before' -Condition ($Script:ChoicePrompts -eq 2)
 
+# D2. The staged runtime must be exactly the approved one before anything changes.
+$staged = Join-Path $Script:Sandbox 'staged'
+New-Item -ItemType Directory -Path $staged -Force | Out-Null
+$setStaged = { param($v) if ($null -eq $v) { Remove-Item -LiteralPath (Join-Path $staged 'package.json') -ErrorAction SilentlyContinue } else { Set-Content -LiteralPath (Join-Path $staged 'package.json') -Value "{ `"version`": `"$v`" }" } }
+$check = { param($approved) try { Assert-DeltaStagedRuntimeMatchesApproval -ApprovedVersion $approved -RuntimeDirectory $staged; 'ok' } catch { "stopped: $($_.Exception.Message)" } }
+& $setStaged '0.3.4'
+Assert-Equal -Name 'D2. approved 0.3.4, staged 0.3.4: continues' -Expected 'ok' -Actual (& $check '0.3.4')
+Assert-Equal -Name 'D2. approved v0.3.4 (tag form), staged 0.3.4: continues' -Expected 'ok' -Actual (& $check 'v0.3.4')
+$r = & $check '0.3.3'
+Assert-True  -Name 'D2. approved 0.3.3, staged 0.3.4 (run 20261215 T2-jordan): stops, nothing changed' -Condition ($r -match '^stopped: ' -and $r -match '0\.3\.4' -and $r -match '0\.3\.3 was approved' -and $r -match 'Nothing on this server was changed')
+& $setStaged '0.3.4-beta'
+Assert-True  -Name 'D2. staged 0.3.4-beta vs approved 0.3.4: not provably equal, stops' -Condition ((& $check '0.3.4') -match '^stopped: ')
+& $setStaged $null
+Assert-True  -Name 'D2. staged version unreadable: stops' -Condition ((& $check '0.3.4') -match '^stopped: .*unreadable')
+Assert-Equal -Name 'D2. no approval (fresh install / full installer / menu): nothing to check' -Expected 'ok' -Actual (& $check $null)
+
+# D3. Bundled 0.3.4 newer than latest 0.3.3, approved 0.3.4: kept without a download or prompt, check passes.
+& $setStaged '0.3.4'
+$Script:UpdateCalls = 0; $Script:ChoicePrompts = 0
+Update-DeltaRuntimeArtifact -RuntimeDirectory $staged -ProjectRoot $Script:Sandbox -ApprovedVersion '0.3.4'
+Assert-True  -Name 'D3. approved bundled 0.3.4 over latest 0.3.3: no download, no prompt, staged = approved' -Condition ($Script:UpdateCalls -eq 0 -and $Script:ChoicePrompts -eq 0 -and (& $check '0.3.4') -eq 'ok')
+
 # ---------------------------------------------------------------------------
 # E. Static wiring
 # ---------------------------------------------------------------------------
 
 $setupText = Get-Content -LiteralPath $setupPath -Raw
 Assert-True -Name 'E. the orchestration passes the approved runtime version' -Condition ($setupText -match 'Update-DeltaRuntimeArtifact -RuntimeDirectory \$Script:DeltaRuntimeSourceDirectory -ProjectRoot \$Script:ProjectRoot -ApprovedVersion \$Script:DeltaApprovedRuntimeVersion')
+Assert-True -Name 'E. staged runtime is checked against the approval right after staging, before the contract check and any server change' -Condition ($setupText -match '(?s)-ApprovedVersion \$Script:DeltaApprovedRuntimeVersion\s*\r?\n\s*Assert-DeltaStagedRuntimeMatchesApproval -ApprovedVersion \$Script:DeltaApprovedRuntimeVersion -RuntimeDirectory \$Script:DeltaRuntimeSourceDirectory\s*\r?\n(\s*#[^\n]*\r?\n)*\s*Assert-DeltaStagedArtifactContract')
 Assert-True -Name 'E. the post-install screen opens the management menu directly (no re-detection prompt)' -Condition ($setupText -match 'Show-DeltaManagementMenu -InstallPath \$managedPath')
 $menuText = Import-FunctionFromScript -Path $setupPath -FunctionName 'Show-DeltaManagementMenu'
 Assert-True -Name 'E. the management menu still offers Update, Reinstall, Start/Stop and maintenance' -Condition ($menuText -match "'1\. Update DELTA'" -and $menuText -match "'2\. Reinstall DELTA'" -and $menuText -match 'Reset administrator password' -and $menuText -match 'Resolve-DeltaServiceRepairPlan')
