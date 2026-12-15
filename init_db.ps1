@@ -36,11 +36,18 @@
     not just checking that psql exited 0.
 
     Immediately after that validation succeeds, Set-DeltaAdministratorPassword
-    prompts for a password for the DELTA administrator account the schema
-    itself seeds (username/email are fixed, seeded values, shown but never
-    prompted for) and UPDATEs it onto that existing row - never INSERTs a
-    new one - via pgcrypto's crypt()/gen_salt('bf', 10), then verifies
-    exactly one row was affected before continuing.
+    prompts for a password for the DELTA administrator account (username/
+    email are fixed installer values, shown but never prompted for) and
+    creates the account, or sets its password if the schema already seeded
+    one (INSERT ... ON CONFLICT (email) DO UPDATE, Get-DeltaAdminAccountUpsertSql),
+    via pgcrypto's crypt()/gen_salt('bf', 10), then verifies exactly one
+    row was returned before continuing. Up to DELTA 0.3.3 the schema seeded
+    admin@admin.com; from 0.3.4 it seeds no super admin, so the account is
+    created here.
+
+    When dts_db_schema.sql includes post-chain steps (DELTA 0.3.4 onward),
+    the restore runs them in place; their delta_migrations.applied rows are
+    verified after the restore.
 
 .PARAMETER PostgresHost
     PostgreSQL server host. Defaults to localhost.
@@ -209,6 +216,25 @@ function Initialize-DeltaDatabase {
         $plainPassword = $null
     }
 
+    # Post-chain steps dts_db_schema.sql includes (DELTA 0.3.4 onward: the
+    # legacy super-admin remediation) ran in place during the restore; each
+    # must have recorded itself in delta_migrations.applied. A fresh schema
+    # has no super-admin account, so the remediation needs no operator
+    # input here - it only records itself.
+    if (@($contract.SeedIncludes).Count -gt 0) {
+        $connection = New-DeltaPgConnection -BinDirectory $bin -PostgresHost $PostgresHost -Port $Port -Username $Username -Password $Password
+        $postState = Get-DeltaPostChainState -Connection $connection -DatabaseName $DatabaseName -Contract $contract
+        if ($postState.Error) {
+            Stop-Setup "Post-import validation failed: could not read delta_migrations.applied. $($postState.Error)"
+        }
+        $expected = @($contract.PostChainSteps | Where-Object { @($contract.SeedIncludes) -contains $_.File } | ForEach-Object { $_.LedgerName })
+        $missing = @($expected | Where-Object { @($postState.Recorded) -notcontains $_ })
+        if ($missing.Count -gt 0) {
+            Stop-Setup "Post-import validation failed: the schema includes post-chain step(s) that did not record themselves in delta_migrations.applied: $($missing -join ', ')."
+        }
+        Write-Detail "Post-chain steps recorded: $($expected -join ', ')"
+    }
+
     Write-Host ''
     Write-Success 'DELTA database initialized successfully.'
     Write-Host ''
@@ -254,28 +280,28 @@ function Read-DeltaAdministratorPassword {
 
 function Set-DeltaAdministratorPassword {
     <#
-      Configures the password on the DELTA administrator account the
-      schema itself already seeds (dts_db_schema.sql:2669) - deliberately
-      an UPDATE against the existing seeded row, never an INSERT of a
-      new one: idempotent (safe to re-run), avoids a duplicate/unique
-      violation against the row the schema already created, and needs no
-      fixed UUID of its own. Creating the account is the schema's
-      responsibility; this only ever configures the deployment-specific
-      password on the one the schema already created.
+      Creates the DELTA administrator account, or sets its password when
+      the schema already seeded it - one INSERT ... ON CONFLICT (email) DO
+      UPDATE SET password = EXCLUDED.password (Get-DeltaAdminAccountUpsertSql,
+      lib\DeltaDatabaseMigration.ps1). Idempotent (safe to re-run), and
+      correct for both schema generations: up to DELTA 0.3.3,
+      dts_db_schema.sql seeded admin@admin.com with a known default
+      password, and this replaced it; from 0.3.4 the schema seeds no super
+      admin at all (and its legacy super-admin remediation disables any
+      account still on the former default), so an UPDATE alone would find
+      nothing and the account is created here. The id comes from the
+      column default (gen_random_uuid()).
 
-      Username and email are fixed, seeded values (dts_db_schema.sql
-      line 2669: first_name/last_name = 'admin', email =
-      'admin@admin.com') - displayed for the operator's information
-      only, never prompted for.
+      Username and email are fixed installer values (first_name/last_name
+      = 'admin', email = 'admin@admin.com') - displayed for the
+      operator's information only, never prompted for.
 
       IMPORTANT: public.super_admin_users has no "username" column at
-      all - only id/first_name/last_name/email/password (confirmed
-      directly against dts_db_schema.sql:1011-1017). The row is
-      identified by `email` instead, which the schema also gives a
-      UNIQUE constraint (super_admin_users_email_unique,
-      dts_db_schema.sql:3031-3032) - guaranteeing the UPDATE below can
-      only ever match zero or one row, which is exactly what the
-      row-count validation afterward checks for.
+      all - only id/first_name/last_name/email/password. The row is
+      identified by `email`, which the schema gives a UNIQUE constraint
+      (super_admin_users_email_unique) - the ON CONFLICT target, and the
+      guarantee that RETURNING yields exactly one row, which is what the
+      validation afterward checks for.
 
       Uses pgcrypto's crypt()/gen_salt('bf', 10) - already available
       immediately after schema restore, since dts_db_schema.sql itself
@@ -294,7 +320,7 @@ function Set-DeltaAdministratorPassword {
         - psql only expands :'var' / :var substitutions when the SQL
           comes from a script (-f, or stdin) - NOT from a -c command
           string, which fails with "syntax error at or near ':'". So the
-          UPDATE has to be written to a temporary script file and run
+          statement has to be written to a temporary script file and run
           via -f, never -c.
         - Passing the password itself via -v "password=$value" breaks
           silently (empty output, no error) the moment the value
@@ -344,12 +370,8 @@ function Set-DeltaAdministratorPassword {
         Stop-Setup "Required PostgreSQL executable not found: $psqlExe"
     }
 
-    $escapedEmail = $adminEmail.Replace("'", "''")
     $updateSqlPath = Join-Path -Path $env:TEMP -ChildPath "delta-admin-update-$([guid]::NewGuid().ToString('N')).sql"
-    Set-Content -LiteralPath $updateSqlPath -Encoding utf8 -Value @(
-        '\getenv password DELTA_ADMIN_NEW_PASSWORD'
-        "UPDATE public.super_admin_users SET password = crypt(:'password', gen_salt('bf', 10)) WHERE email = '$escapedEmail' RETURNING email;"
-    )
+    Set-Content -LiteralPath $updateSqlPath -Encoding utf8 -Value (Get-DeltaAdminAccountUpsertSql -Email $adminEmail)
 
     $plainConnectionPassword = ConvertTo-PlainText -SecureString $Password
     $plainAdminPassword      = ConvertTo-PlainText -SecureString $adminPassword
@@ -395,15 +417,8 @@ function Set-DeltaAdministratorPassword {
     }
 
     $updatedRows = @($output | Where-Object { $_.Trim() })
-    if ($updatedRows.Count -eq 0) {
-        Stop-Setup @'
-Unable to locate the default DELTA administrator account.
-
-The restored database does not contain the expected seeded administrator.
-'@
-    }
-    if ($updatedRows.Count -gt 1) {
-        Stop-Setup "Expected exactly one DELTA administrator account to update, but $($updatedRows.Count) rows matched email '$adminEmail'. Refusing to continue with an ambiguous match."
+    if ($updatedRows.Count -ne 1) {
+        Stop-Setup "Expected the DELTA administrator account '$adminEmail' to be created or updated exactly once, but the statement returned $($updatedRows.Count) row(s). Refusing to continue with an ambiguous result."
     }
 
     Write-Success '    Administrator account configured successfully.'

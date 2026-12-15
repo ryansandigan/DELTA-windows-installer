@@ -22,12 +22,32 @@
     the contract and its fail-closed rules.
 
     Outcomes:
-      - database already at the artifact's schema    -> "already current"
-      - a chain in the artifact reaches the target    -> migrate, in ONE
-        transaction, verified before commit (Invoke-DeltaSchemaMigration)
+      - database already at the artifact's schema, every post-chain step
+        recorded                                      -> "already current"
+      - a chain in the artifact reaches the target, or the database is at
+        the target with a post-chain step not yet recorded
+                                                      -> migrate, in ONE
+        transaction, verified before commit (Invoke-DeltaSchemaMigration):
+        the target version AND every post-chain ledger row
       - newer than the artifact, unknown version, broken or invalid chain,
         uninitialized or missing database             -> refuse, change
         nothing, exit 1
+
+    Operator input (DELTA 0.3.4 onward): when a pending post-chain step is
+    DELTA's legacy super-admin remediation and the database has super-admin
+    accounts with a password, the operator is asked - masked, in both modes
+    - for the former default super-admin password. It is handed only to the
+    migration's psql process (PGOPTIONS) and is never displayed, logged or
+    saved. A wrong or missing value makes the step refuse; the whole run is
+    rolled back, the database is unchanged, and the operator is asked again
+    (3 attempts). Empty input cancels with nothing run. There is no
+    unattended way to supply it: a non-interactive session stops before
+    migrating.
+
+    After the run, super-admin accounts whose password login is disabled
+    are listed. Nothing here resets, recreates or re-enables an account;
+    recovery is setup.ps1's operator-confirmed "Reset administrator
+    password".
 
     Same two-mode support as init_db.ps1:
 
@@ -133,6 +153,9 @@ function Update-DeltaDatabase {
     Write-Detail "Runtime package version: $(if ($contract.PackageVersion) { $contract.PackageVersion } else { '(unreadable)' })"
     Write-Detail "Target schema version  : $($contract.TargetSchemaVersion) (from $($Script:DeltaSchemaSeedScriptName))"
     Write-Detail "Can migrate from       : $(@($contract.UpgradableVersions) -join ', ')"
+    if (@($contract.PostChainSteps).Count -gt 0) {
+        Write-Detail "Post-chain steps       : $((@($contract.PostChainSteps) | ForEach-Object { "$($_.File) (ledger: $($_.LedgerName))" }) -join ', ')"
+    }
 
     if ($ExpectedTargetVersion -and $contract.TargetSchemaVersion -ne $ExpectedTargetVersion) {
         Stop-Setup "The deployed artifact targets schema $($contract.TargetSchemaVersion), but setup verified a staged artifact targeting $ExpectedTargetVersion. Refusing to migrate against an artifact that changed after verification. The database was not changed."
@@ -163,7 +186,22 @@ function Update-DeltaDatabase {
         Stop-Setup "Database '$DatabaseName' is at schema '$($state.Version)', but setup's preflight found '$ExpectedFromVersion'. It changed after the plan was made, so nothing was run."
     }
 
-    $plan = Resolve-DeltaSchemaMigrationPlan -Contract $contract -DatabaseExists $true -DatabaseInitialized $state.Initialized -CurrentVersion $state.Version
+    # Post-chain steps (lib\DeltaDatabaseMigration.ps1): which are already
+    # recorded in this database's ledger, and whether the pending ones need
+    # operator input. A database at the target with a pending step is
+    # planned as a post-chain-only Migrate.
+    $postState = $null
+    if ($state.Initialized -and @($contract.PostChainSteps).Count -gt 0) {
+        $postState = Get-DeltaPostChainState -Connection $connection -DatabaseName $DatabaseName -Contract $contract
+        if ($postState.Error) {
+            Stop-Setup "Could not read the post-chain ledger (delta_migrations.applied) of database '$DatabaseName': $($postState.Error)`nNothing was run and the database was not changed."
+        }
+        Write-Detail "Post-chain recorded    : $(if (@($postState.Recorded).Count) { @($postState.Recorded) -join ', ' } else { '(none)' })"
+    }
+    $pendingPost = if ($postState) { @($postState.Pending) } else { @() }
+
+    $plan = Resolve-DeltaSchemaMigrationPlan -Contract $contract -DatabaseExists $true -DatabaseInitialized $state.Initialized -CurrentVersion $state.Version `
+        -PendingPostChainSteps $pendingPost
 
     $versionBefore = $state.Version
     $versionAfter  = $state.Version
@@ -177,15 +215,63 @@ function Update-DeltaDatabase {
             foreach ($step in $plan.Steps) {
                 Write-Detail "  $($step.FromVersion) -> $($step.ToVersion)  ($($step.File))"
             }
-            $migration = Invoke-DeltaSchemaMigration -Connection $connection -DatabaseName $DatabaseName -Contract $contract -Plan $plan
+            foreach ($step in @($contract.PostChainSteps)) {
+                $status = if (@($pendingPost | ForEach-Object { $_.LedgerName }) -contains $step.LedgerName) { 'pending' } elseif ($postState) { 'already recorded - skips itself' } else { 'runs' }
+                Write-Detail "  post-chain: $($step.File)  ($status)"
+            }
+
+            # Operator input for a pending post-chain step: asked before the
+            # first run when the database state shows it is needed, or after
+            # a run the step itself refused for lack of it. Every refusal
+            # rolls the whole transaction back, so a retry starts from the
+            # same, unchanged database.
+            $sessionSettings = @{}
+            $maxAttempts = 3
+            $migration = $null
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                if ($postState -and @($postState.RequiredSettings) -contains $Script:DeltaLegacySuperAdminPasswordSetting -and
+                    -not $sessionSettings.ContainsKey($Script:DeltaLegacySuperAdminPasswordSetting)) {
+                    $value = Read-DeltaLegacySuperAdminPassword
+                    if (-not $value) {
+                        Stop-Setup "Database upgrade canceled: the former default super-admin password was not entered. Nothing was run, and database '$DatabaseName' is unchanged at schema $($state.Version)."
+                    }
+                    $sessionSettings[$Script:DeltaLegacySuperAdminPasswordSetting] = $value
+                }
+
+                $migration = Invoke-DeltaSchemaMigration -Connection $connection -DatabaseName $DatabaseName -Contract $contract -Plan $plan `
+                    -SessionSettings $sessionSettings
+                if ($migration.Succeeded -or $migration.DatabaseChanged -or -not $migration.FailureKind) { break }
+
+                $sessionSettings.Remove($Script:DeltaLegacySuperAdminPasswordSetting)
+                if ($migration.FailureKind -eq 'OperatorInputIncorrect') {
+                    Write-Host ''
+                    Write-Host "The value entered is not the former default super-admin password. The migration was rolled back; database '$DatabaseName' is unchanged at schema $($migration.VersionAfter)." -ForegroundColor Yellow
+                }
+                else {
+                    Write-Host ''
+                    Write-Host "The upgrade needs the former default super-admin password to check the existing super-admin accounts. The migration was rolled back; database '$DatabaseName' is unchanged at schema $($migration.VersionAfter)." -ForegroundColor Yellow
+                }
+                if ($attempt -lt $maxAttempts) {
+                    # Ask (again) on the next attempt.
+                    if (-not $postState) { $postState = [pscustomobject]@{ RequiredSettings = @() } }
+                    $postState.RequiredSettings = @($Script:DeltaLegacySuperAdminPasswordSetting)
+                }
+            }
+            $sessionSettings.Clear()
+
             $versionAfter = $migration.VersionAfter
             if (-not $migration.Succeeded) {
                 $tail = Get-DeltaOutputTail -Lines $migration.Output
                 if (-not $migration.DatabaseChanged) {
+                    $why = switch ($migration.FailureKind) {
+                        'OperatorInputIncorrect' { "The former default super-admin password was not accepted after $maxAttempts attempts. Verify it in your authorized release records (see the DELTA installation guide) and run the upgrade again.`n`n" }
+                        'OperatorInputRequired'  { "The former default super-admin password is required and was not supplied.`n`n" }
+                        default { '' }
+                    }
                     Stop-Setup @"
 Database migration FAILED and was rolled back. Database '$DatabaseName' is unchanged at schema $($migration.VersionAfter).
 
-psql output:
+${why}psql output:
 $tail
 "@
                 }
@@ -198,6 +284,9 @@ $tail
             }
             Write-Step 'Validating upgrade...'
             Write-Success "    Schema verified at $versionAfter."
+            if (@($contract.PostChainSteps).Count -gt 0) {
+                Write-Success "    Post-chain steps verified as recorded: $((@($contract.PostChainSteps) | ForEach-Object { $_.LedgerName }) -join ', ')."
+            }
             $outcomeMessage = 'Database migrated successfully.'
         }
         default {
@@ -215,6 +304,24 @@ Database schema version: $($state.Version)
 
     Write-Host ''
     Write-Success $outcomeMessage
+
+    # Report - never change - super-admin accounts whose password login is
+    # disabled (DELTA's legacy super-admin remediation blanks the password
+    # of an account that still used the former default). Recovery is the
+    # operator's explicit choice: setup.ps1 offers it after an update, and
+    # its "Reset administrator password" option is always available.
+    $disabled = Get-DeltaDisabledSuperAdminAccounts -Connection $connection -DatabaseName $DatabaseName
+    if ($disabled.Error) {
+        Write-Host "Note: could not check for disabled super-admin accounts: $($disabled.Error)" -ForegroundColor Yellow
+    }
+    elseif (@($disabled.Accounts).Count -gt 0) {
+        Write-Host ''
+        Write-Host "$(@($disabled.Accounts).Count) super-admin account(s) cannot log in with a password (password login disabled):" -ForegroundColor Yellow
+        foreach ($a in @($disabled.Accounts)) { Write-Detail $a }
+        Write-Host 'Nothing was changed for these accounts by this check. To set a new password for the'
+        Write-Host "DELTA administrator account, run setup.ps1 and choose 'Reset administrator password'."
+    }
+
     Write-Host ''
     Write-Host 'Version before:'
     Write-Host $versionBefore
