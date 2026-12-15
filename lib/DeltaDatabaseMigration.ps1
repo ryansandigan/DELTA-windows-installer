@@ -1160,6 +1160,23 @@ function Get-DeltaMigrationFailureKind {
     return $null
 }
 
+function Test-DeltaOperatorPromptAvailable {
+    <#
+      Can this session ask a person anything? No when PowerShell was
+      started with -NonInteractive, and no for a local console host without
+      an interactive window station (a service or a scheduled task: nobody
+      is there to answer). Yes for an interactive console, and for a remote
+      session (PowerShell Direct / WinRM), whose Read-Host is answered at
+      the caller's own console. Anything else that cannot prompt still
+      makes Read-Host throw, which the caller treats the same way.
+    #>
+    foreach ($arg in [Environment]::GetCommandLineArgs()) {
+        if ($arg -match '^-noni') { return $false }
+    }
+    if ($Host.Name -ne 'ConsoleHost') { return $true }
+    return [Environment]::UserInteractive
+}
+
 function Read-DeltaLegacySuperAdminPassword {
     <#
       Asks the operator for the former default super-admin password that
@@ -1168,12 +1185,13 @@ function Read-DeltaLegacySuperAdminPassword {
       and only ever reaches the migration's psql process (PGOPTIONS, via
       Invoke-DeltaPgCommand). Empty input means cancel: returns $null.
 
-      Interactive only: with no console (a service, a non-interactive
-      host) this stops before anything is run, with the database unchanged.
+      Interactive only: when nobody can be asked (Test-DeltaOperatorPromptAvailable:
+      -NonInteractive, a service or scheduled task) this stops before
+      anything is run, with the database unchanged.
     #>
     param([string]$Reason)
 
-    if (-not [Environment]::UserInteractive) {
+    if (-not (Test-DeltaOperatorPromptAvailable)) {
         Stop-Setup 'This database upgrade needs the former default super-admin password, and this session is not interactive, so it cannot be asked for. Nothing was run and the database was not changed. Run the upgrade from an interactive PowerShell console.'
     }
 
