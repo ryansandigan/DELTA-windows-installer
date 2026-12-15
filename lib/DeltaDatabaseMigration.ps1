@@ -59,6 +59,46 @@
         exactly one row at the target version. A chain that "succeeds" but
         lands anywhere else therefore commits nothing.
 
+    Post-chain steps (added after v1.0.14 for DELTA 0.3.4). After the last
+    version-chain block, upgrade_database.sql may include further files
+    unconditionally, outside any \if: "\ir <plain-file>.sql". psql runs them
+    on every upgrade, whatever version the chain started from, in the same
+    --single-transaction run, before the verification script. They exist
+    for data remediations that are not schema-version steps (the first is
+    DELTA 0.3.4's 20261209120000_disable_legacy_super_admin_password.sql).
+    The contract accepts one only if:
+      - it comes after the last chain block (never before, between or
+        inside one);
+      - its name is a plain file name inside dts_database, and the file
+        exists;
+      - it contains no psql meta-command, never sets version_no and never
+        writes dts_system_info;
+      - it is LEDGER-GUARDED: it checks delta_migrations.applied for its
+        own name before acting and records exactly one name there
+        ("INSERT INTO delta_migrations.applied (name) VALUES ('<name>')").
+        That name is how the installer knows whether the step has already
+        been applied to a database;
+      - any custom session setting it reads (current_setting('x.y')) is one
+        this installer knows how to obtain from the operator
+        ($Script:DeltaOperatorSessionSettings).
+    dts_db_schema.sql may include post-chain steps the same way (a fresh
+    database is then created with them applied); any \ir in it must name a
+    declared post-chain step. Post-chain files are part of the fingerprint.
+
+    A database already at the target schema whose post-chain ledger rows
+    are not all recorded is planned as a Migrate with no chain steps
+    (PostChainOnly), with the same backup, transaction and verification as
+    any migration. The verification script proves BOTH the final
+    version_no and that every post-chain ledger row is recorded, so a
+    failed or refused post-chain step rolls the whole run back.
+
+    Operator input for a post-chain step (the former default super-admin
+    password) is passed to that one psql process only, as
+    PGOPTIONS "-c <setting>=<value>", set and removed by
+    Invoke-DeltaPgCommand exactly like PGPASSWORD, and redacted from any
+    captured output. It is never written to a file, a command line or a
+    log.
+
     Every PostgreSQL client call goes through Invoke-DeltaPgCommand, so the
     test suite (tools\test-delta-database-migration.ps1) can replace that
     one function and exercise all of this without a database.
@@ -71,6 +111,23 @@ $Script:DeltaSchemaDatabaseDirectoryName = 'dts_database'
 $Script:DeltaSchemaChainScriptName       = 'upgrade_database.sql'
 $Script:DeltaSchemaSeedScriptName        = 'dts_db_schema.sql'
 $Script:DeltaSchemaVersionPattern        = '^\d+(\.\d+){1,3}$'
+$Script:DeltaPlainSqlFilePattern         = '^[A-Za-z0-9_.\-]+\.sql$'
+$Script:DeltaLedgerNamePattern           = '^[A-Za-z0-9_]+$'
+
+# Custom session settings a post-chain step may read, and what the
+# installer asks the operator for. Anything else a post-chain step reads
+# with current_setting('x.y') makes the contract invalid: the installer
+# could not supply it, so the step would fail on every run.
+$Script:DeltaLegacySuperAdminPasswordSetting = 'delta.legacy_super_admin_password'
+$Script:DeltaOperatorSessionSettings = @{
+    'delta.legacy_super_admin_password' = 'LegacySuperAdminPassword'
+}
+
+# The exact messages DELTA's legacy super-admin remediation raises. They are
+# mapped to operator wording; both are raised before the step changes
+# anything, and the run is one transaction, so the database is unchanged.
+$Script:DeltaRemediationInputRequiredPattern  = 'Legacy super-admin password check requires operator input'
+$Script:DeltaRemediationInputIncorrectPattern = 'Incorrect former default super-admin password'
 
 # ---------------------------------------------------------------------------
 # Versions
@@ -204,15 +261,17 @@ function Get-DeltaSchemaSeedVersion {
 function ConvertFrom-DeltaUpgradeChainScript {
     <#
       Parses upgrade_database.sql against the strict grammar the artifact
-      uses. Returns @{ Steps; Errors }. Steps are in file order:
-      @{ Order; FromVersion; Variable; File; Line }. Any line outside the
-      grammar is an error - the static plan is only trustworthy if it is
-      provably what psql will do.
+      uses. Returns @{ Steps; PostChainSteps; Errors }. Steps are in file
+      order: @{ Order; FromVersion; Variable; File; Line }. PostChainSteps
+      are the unconditional "\ir <file>" lines after the last chain block:
+      @{ Order; File; Line }. Any line outside the grammar is an error - the
+      static plan is only trustworthy if it is provably what psql will do.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
 
-    $steps  = New-Object System.Collections.Generic.List[object]
-    $errors = New-Object System.Collections.Generic.List[string]
+    $steps     = New-Object System.Collections.Generic.List[object]
+    $postChain = New-Object System.Collections.Generic.List[object]
+    $errors    = New-Object System.Collections.Generic.List[string]
 
     $pendingVar     = $null
     $pendingVersion = $null
@@ -236,6 +295,23 @@ function ConvertFrom-DeltaUpgradeChainScript {
             if (-not (ConvertTo-DeltaSchemaVersion -VersionText $pendingVersion)) {
                 $errors.Add("line ${lineNo}: '$pendingVersion' is not a schema version")
             }
+            if ($postChain.Count -gt 0) {
+                $errors.Add("line ${lineNo}: version-chain block after the post-chain include on line $($postChain[0].Line) - post-chain includes must come after the last chain block")
+            }
+            continue
+        }
+
+        if (-not $inIf -and $line -match '^\\ir\s+(\S+)$') {
+            $file = $Matches[1]
+            if ($pendingVar) {
+                $errors.Add("line ${lineNo}: '\ir $file' comes between a version SELECT and its \if - a post-chain include must come after the last chain block")
+            }
+            elseif ($file -notmatch $Script:DeltaPlainSqlFilePattern -or $file -match '\.\.') {
+                $errors.Add("line ${lineNo}: post-chain include '$file' is not a plain file name inside dts_database")
+            }
+            else {
+                $postChain.Add([pscustomobject]@{ Order = $postChain.Count + 1; File = $file; Line = $lineNo })
+            }
             continue
         }
 
@@ -253,7 +329,7 @@ function ConvertFrom-DeltaUpgradeChainScript {
         if ($inIf -and $line -match '^\\ir\s+(\S+)$') {
             $file = $Matches[1]
             if ($ifFile) { $errors.Add("line ${lineNo}: more than one \ir inside one \if block") }
-            elseif ($file -notmatch '^[A-Za-z0-9_.\-]+\.sql$' -or $file -match '\.\.') {
+            elseif ($file -notmatch $Script:DeltaPlainSqlFilePattern -or $file -match '\.\.') {
                 $errors.Add("line ${lineNo}: '$file' is not a plain step file name inside dts_database")
             }
             else { $ifFile = $file }
@@ -281,8 +357,64 @@ function ConvertFrom-DeltaUpgradeChainScript {
     }
 
     if ($inIf) { $errors.Add("line ${ifLine}: \if block is never closed") }
+    if ($pendingVar) { $errors.Add("a version SELECT for :$pendingVar is never followed by its \if") }
 
-    return [pscustomobject]@{ Steps = $steps.ToArray(); Errors = $errors.ToArray() }
+    return [pscustomobject]@{ Steps = $steps.ToArray(); PostChainSteps = $postChain.ToArray(); Errors = $errors.ToArray() }
+}
+
+function Get-DeltaPostChainStepFacts {
+    <#
+      Static checks on one post-chain file (see the header). Returns
+      @{ LedgerName; Settings; Errors }: the one name the step records in
+      delta_migrations.applied, the operator-supplied session settings it
+      reads, and every rule it breaks.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$StepText)
+
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    if ([regex]::Matches($StepText, '(?m)^\s*\\[A-Za-z]').Count -gt 0) {
+        $errors.Add('contains psql meta-commands')
+    }
+    if ($StepText -match "(?is)\bSET\s+version_no\s*=") {
+        $errors.Add('sets version_no - a post-chain step must not change the schema version')
+    }
+    elseif ($StepText -match '(?is)\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(\s+TABLE)?)\s+(ONLY\s+)?(public\.)?"?dts_system_info\b') {
+        $errors.Add('writes dts_system_info - a post-chain step must not change the schema version')
+    }
+
+    $ledger = $null
+    $names = @([regex]::Matches($StepText, "(?is)INSERT\s+INTO\s+delta_migrations\.applied\s*\(\s*name\s*\)\s*VALUES\s*\(\s*'([^']*)'\s*\)") |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($names.Count -eq 0) {
+        $errors.Add("does not record itself in delta_migrations.applied - a post-chain step must be ledger-guarded")
+    }
+    elseif ($names.Count -gt 1) {
+        $errors.Add("records several names in delta_migrations.applied ($($names -join ', '))")
+    }
+    elseif ($names[0] -notmatch $Script:DeltaLedgerNamePattern) {
+        $errors.Add("records '$($names[0])' in delta_migrations.applied, which is not a plain ledger name")
+    }
+    else {
+        $ledger = $names[0]
+        if ($StepText -notmatch "(?is)FROM\s+delta_migrations\.applied\s+WHERE\s+name\s*=\s*'$([regex]::Escape($ledger))'") {
+            $errors.Add("never checks delta_migrations.applied for '$ledger' before acting, so it is not safe to re-run")
+        }
+    }
+
+    $settings = @()
+    foreach ($m in [regex]::Matches($StepText, "(?i)current_setting\(\s*'([^']+)'")) {
+        $name = $m.Groups[1].Value
+        if ($name -notmatch '\.') { continue }   # a built-in setting, not operator input
+        if ($Script:DeltaOperatorSessionSettings.ContainsKey($name)) {
+            if ($settings -notcontains $name) { $settings += $name }
+        }
+        else {
+            $errors.Add("reads session setting '$name', which this installer cannot supply")
+        }
+    }
+
+    return [pscustomobject]@{ LedgerName = $ledger; Settings = $settings; Errors = $errors.ToArray() }
 }
 
 function Get-DeltaStepTargetVersion {
@@ -363,6 +495,8 @@ function Get-DeltaArtifactSchemaContract {
         SeedSchemaVersion    = $null
         TargetSchemaVersion  = $null
         Steps                = @()
+        PostChainSteps       = @()
+        SeedIncludes         = @()
         UpgradableVersions   = @()
         Fingerprint          = $null
         IsValid              = $false
@@ -380,7 +514,8 @@ function Get-DeltaArtifactSchemaContract {
     $hashes = New-Object System.Collections.Generic.List[string]
     $hashOf = { param($p) (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToUpperInvariant() }
 
-    $seed = Get-DeltaSchemaSeedVersion -SchemaText (Get-Content -LiteralPath $seedPath -Raw)
+    $seedText = Get-Content -LiteralPath $seedPath -Raw
+    $seed = Get-DeltaSchemaSeedVersion -SchemaText $seedText
     if ($seed.Error) { $errors.Add("$($Script:DeltaSchemaSeedScriptName): $($seed.Error)") }
     $contract.SeedSchemaVersion = $seed.Version
     $hashes.Add("$($Script:DeltaSchemaSeedScriptName):$(& $hashOf $seedPath)")
@@ -425,6 +560,56 @@ function Get-DeltaArtifactSchemaContract {
     }
     $contract.Steps = $steps
 
+    # Post-chain steps: unconditional includes after the last chain block.
+    $postSteps = @()
+    $seenPostFile = @{}
+    $seenLedger = @{}
+    $chainFiles = @($steps | ForEach-Object { $_.File })
+    foreach ($p in $parsed.PostChainSteps) {
+        $label = "post-chain step $($p.Order) ($($p.File), line $($p.Line))"
+        $postPath = Join-Path -Path $dbDir -ChildPath $p.File
+        $facts = $null
+        if ($seenPostFile.ContainsKey($p.File)) { $errors.Add("$label is included more than once (also line $($seenPostFile[$p.File]))") }
+        else { $seenPostFile[$p.File] = $p.Line }
+        if ($chainFiles -contains $p.File) { $errors.Add("$label is also a version-chain step") }
+        if (-not (Test-Path -LiteralPath $postPath -PathType Leaf)) {
+            $errors.Add("$label is referenced but missing")
+        }
+        else {
+            $facts = Get-DeltaPostChainStepFacts -StepText (Get-Content -LiteralPath $postPath -Raw)
+            foreach ($e in $facts.Errors) { $errors.Add("${label}: $e") }
+            $hashes.Add("$($p.File):$(& $hashOf $postPath)")
+            if ($facts.LedgerName) {
+                if ($seenLedger.ContainsKey($facts.LedgerName)) { $errors.Add("$label records the same ledger name '$($facts.LedgerName)' as $($seenLedger[$facts.LedgerName])") }
+                else { $seenLedger[$facts.LedgerName] = $p.File }
+            }
+        }
+        $postSteps += [pscustomobject]@{
+            Order      = $p.Order
+            File       = $p.File
+            Path       = $postPath
+            Line       = $p.Line
+            LedgerName = $(if ($facts) { $facts.LedgerName } else { $null })
+            Settings   = $(if ($facts) { @($facts.Settings) } else { @() })
+        }
+    }
+    $contract.PostChainSteps = $postSteps
+
+    # A fresh database is created by running dts_db_schema.sql in place, so
+    # anything it includes runs too: only declared post-chain steps may be.
+    $seedIncludes = @()
+    foreach ($m in [regex]::Matches($seedText, '(?m)^[ \t]*\\(i|include|ir|include_relative)[ \t]+(\S+)[ \t]*\r?$')) {
+        $cmd = $m.Groups[1].Value; $file = $m.Groups[2].Value
+        if ($cmd -notin @('ir', 'include_relative')) {
+            $errors.Add("$($Script:DeltaSchemaSeedScriptName) uses \$cmd $file - only \ir of a declared post-chain step is accepted")
+        }
+        elseif (-not $seenPostFile.ContainsKey($file)) {
+            $errors.Add("$($Script:DeltaSchemaSeedScriptName) includes $file, which $($Script:DeltaSchemaChainScriptName) does not declare as a post-chain step")
+        }
+        else { $seedIncludes += $file }
+    }
+    $contract.SeedIncludes = $seedIncludes
+
     if ($errors.Count -eq 0 -and $seed.Version) {
         $seedV = ConvertTo-DeltaSchemaVersion -VersionText $seed.Version
         foreach ($s in $steps) {
@@ -468,9 +653,18 @@ function Resolve-DeltaSchemaMigrationPlan {
 
       Action
         Initialize  no database yet: create it from dts_db_schema.sql
-        Current     already at the target schema: no migration
-        Migrate     the artifact's chain carries it to the target (Steps)
+        Current     already at the target schema, and no post-chain step
+                    pending: no migration
+        Migrate     the artifact's chain carries it to the target (Steps),
+                    or - PostChainOnly - it is already at the target but
+                    post-chain steps are not all recorded yet
+                    (PostChainSteps): the same backed-up, verified,
+                    single-transaction run applies them
         Blocked     nothing may be deployed against this database (Reason)
+
+      $PendingPostChainSteps is the caller's reading of the database's
+      ledger (Get-DeltaPostChainState .Pending). Callers that pass nothing
+      get the v1.0.14 decision: Current means nothing to run.
 
       Reason (Blocked)
         InvalidContract  the artifact's own contract failed validation
@@ -485,17 +679,21 @@ function Resolve-DeltaSchemaMigrationPlan {
         [Parameter(Mandatory)]$Contract,
         [Parameter(Mandatory)][bool]$DatabaseExists,
         [bool]$DatabaseInitialized,
-        [AllowNull()][AllowEmptyString()][string]$CurrentVersion
+        [AllowNull()][AllowEmptyString()][string]$CurrentVersion,
+        [AllowNull()][AllowEmptyCollection()][object[]]$PendingPostChainSteps = @()
     )
 
     $target = $Contract.TargetSchemaVersion
+    $pendingPost = @($PendingPostChainSteps | Where-Object { $_ })
     $plan = [ordered]@{
-        Action        = $null
-        Reason        = $null
-        FromVersion   = $CurrentVersion
-        TargetVersion = $target
-        Steps         = @()
-        Message       = $null
+        Action         = $null
+        Reason         = $null
+        FromVersion    = $CurrentVersion
+        TargetVersion  = $target
+        Steps          = @()
+        PostChainSteps = @()
+        PostChainOnly  = $false
+        Message        = $null
     }
     $done = { param($a, $r, $m) $plan.Action = $a; $plan.Reason = $r; $plan.Message = $m; return [pscustomobject]$plan }
 
@@ -515,12 +713,18 @@ function Resolve-DeltaSchemaMigrationPlan {
     $plan.FromVersion = $CurrentVersion
 
     if ($CurrentVersion -eq $target) {
+        if ($pendingPost.Count -gt 0) {
+            $plan.PostChainSteps = $pendingPost
+            $plan.PostChainOnly  = $true
+            return (& $done 'Migrate' $null "The database is already at schema $target, but post-chain step(s) not yet recorded will be applied: $(($pendingPost | ForEach-Object { $_.File }) -join ', ').")
+        }
         return (& $done 'Current' $null "The database is already at schema $target.")
     }
 
     $sim = Invoke-DeltaChainSimulation -Steps $Contract.Steps -StartVersion $CurrentVersion
     if ($sim.Steps.Count -gt 0) {
         $plan.Steps = $sim.Steps
+        $plan.PostChainSteps = $pendingPost
         if ($sim.FinalVersion -eq $target) {
             $path = (@($CurrentVersion) + @($sim.Steps | ForEach-Object { $_.ToVersion })) -join ' -> '
             return (& $done 'Migrate' $null "Migration path: $path")
@@ -538,6 +742,75 @@ function Resolve-DeltaSchemaMigrationPlan {
 # PostgreSQL client calls (the one seam the tests replace)
 # ---------------------------------------------------------------------------
 
+function ConvertTo-DeltaPgOptionsValue {
+    <#
+      Escapes one value for PGOPTIONS. libpq splits PGOPTIONS on
+      whitespace and treats a backslash as "take the next character
+      literally" (pg_split_opts), so every backslash is doubled and every
+      whitespace character is preceded by a backslash. Nothing else needs
+      escaping: the value is never parsed by a shell.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { [void]$sb.Append('\\') }
+        elseif ([char]::IsWhiteSpace($ch)) { [void]$sb.Append('\').Append($ch) }
+        else { [void]$sb.Append($ch) }
+    }
+    return $sb.ToString()
+}
+
+function ConvertTo-DeltaPgOptionsText {
+    <#
+      "-c name=value" for each session setting, escaped for PGOPTIONS.
+      $Settings maps a setting name to a SecureString. Names must be plain
+      dotted identifiers; values must not be empty. The returned text
+      contains the plain values: the caller puts it in the environment of
+      one child process and drops it.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Settings)
+    $parts = @()
+    foreach ($name in @($Settings.Keys | Sort-Object)) {
+        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$') {
+            throw "Refusing to pass session setting '$name': not a plain dotted setting name."
+        }
+        $secure = $Settings[$name]
+        if ($secure -isnot [SecureString]) { throw "Session setting '$name' must be passed as a SecureString." }
+        $plainValue = ConvertTo-PlainText -SecureString $secure
+        if ($plainValue.Length -eq 0) { throw "Session setting '$name' has an empty value." }
+        $parts += "-c $name=$(ConvertTo-DeltaPgOptionsValue -Value $plainValue)"
+        $plainValue = $null
+    }
+    return ($parts -join ' ')
+}
+
+function Hide-DeltaSecretText {
+    <#
+      Replaces every occurrence of each secret (and its PGOPTIONS-escaped
+      form) in captured client output with <redacted>. Defence in depth:
+      PostgreSQL and the DELTA steps never echo these values, but a
+      malformed option or a future error message must not be able to put
+      one on the console or in a transcript. Values shorter than 3
+      characters are not searched for (they would mangle ordinary text).
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$Lines,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Secrets
+    )
+    $forms = @()
+    foreach ($s in @($Secrets | Where-Object { $_ -and $_.Length -ge 3 })) {
+        $forms += $s
+        $escaped = ConvertTo-DeltaPgOptionsValue -Value $s
+        if ($escaped -ne $s) { $forms += $escaped }
+    }
+    $forms = @($forms | Sort-Object -Property Length -Descending)
+    return @(foreach ($line in @($Lines)) {
+            $text = "$line"
+            foreach ($f in $forms) { $text = $text.Replace($f, '<redacted>') }
+            $text
+        })
+}
+
 function Invoke-DeltaPgCommand {
     <#
       Runs a PostgreSQL client executable with PGPASSWORD set only for the
@@ -545,19 +818,42 @@ function Invoke-DeltaPgCommand {
       for a non-zero exit. psql writes NOTICEs to stderr, so the global
       'Stop' preference is relaxed around the call, as everywhere else in
       this installer.
+
+      -SessionSettings (name -> SecureString) is the only way an operator
+      value reaches a SQL step: it becomes PGOPTIONS "-c name=value" for
+      this one child process, appended to any PGOPTIONS the operator
+      already had, and PGOPTIONS is restored (or removed) in the same
+      finally block that restores PGPASSWORD - on success, on a non-zero
+      exit and on an exception alike. The values never appear in the
+      argument list, and the connection password and every session value
+      are redacted from the returned output.
     #>
     param(
         [Parameter(Mandatory)][string]$FilePath,
         [Parameter(Mandatory)][string[]]$Arguments,
-        [Parameter(Mandatory)][SecureString]$Password
+        [Parameter(Mandatory)][SecureString]$Password,
+        [hashtable]$SessionSettings
     )
 
     $plain = ConvertTo-PlainText -SecureString $Password
+    $secrets = @($plain)
+    $optionsText = $null
+    if ($SessionSettings -and $SessionSettings.Count -gt 0) {
+        $optionsText = ConvertTo-DeltaPgOptionsText -Settings $SessionSettings
+        foreach ($v in $SessionSettings.Values) { $secrets += (ConvertTo-PlainText -SecureString $v) }
+    }
+    $hadPgOptions = Test-Path -Path Env:\PGOPTIONS
+    $previousPgOptions = $env:PGOPTIONS
     $previousPgPassword = $env:PGPASSWORD
     $previousEap = $ErrorActionPreference
+    $output = @()
+    $exitCode = $null
     try {
         $ErrorActionPreference = 'Continue'
         $env:PGPASSWORD = $plain
+        if ($optionsText) {
+            $env:PGOPTIONS = if ($hadPgOptions -and $previousPgOptions) { "$previousPgOptions $optionsText" } else { $optionsText }
+        }
         $output = & $FilePath @Arguments 2>&1
         $exitCode = $LASTEXITCODE
     }
@@ -565,9 +861,16 @@ function Invoke-DeltaPgCommand {
         $ErrorActionPreference = $previousEap
         if ($null -eq $previousPgPassword) { Remove-Item -Path Env:\PGPASSWORD -ErrorAction SilentlyContinue }
         else { $env:PGPASSWORD = $previousPgPassword }
+        if ($optionsText) {
+            if ($hadPgOptions) { $env:PGOPTIONS = $previousPgOptions }
+            else { Remove-Item -Path Env:\PGOPTIONS -ErrorAction SilentlyContinue }
+        }
         $plain = $null
+        $optionsText = $null
     }
-    return [pscustomobject]@{ ExitCode = $exitCode; Output = @($output | ForEach-Object { "$_" }) }
+    $lines = @(Hide-DeltaSecretText -Lines @($output | ForEach-Object { "$_" }) -Secrets $secrets)
+    $secrets = $null
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $lines }
 }
 
 function New-DeltaPgConnection {
@@ -634,6 +937,77 @@ function Get-DeltaDatabaseSchemaState {
     return [pscustomobject]$state
 }
 
+function Get-DeltaPostChainState {
+    <#
+      Read-only. Which of the contract's post-chain steps this database has
+      already recorded in delta_migrations.applied, which are pending, and
+      which operator-supplied session settings the pending ones will need.
+
+      The legacy super-admin password is needed when its step is pending
+      AND at least one public.super_admin_users row has a non-empty
+      password - exactly the condition under which DELTA's remediation
+      refuses to run without it. (An installer-created install whose admin
+      password was already changed still needs it: the step checks the
+      value before it looks at any account.)
+
+      Returns @{ LedgerExists; Recorded; Pending; RequiredSettings; Error }.
+      A contract with no post-chain steps runs no query.
+    #>
+    param(
+        [Parameter(Mandatory)]$Connection,
+        [Parameter(Mandatory)][string]$DatabaseName,
+        [Parameter(Mandatory)]$Contract
+    )
+
+    $result = [ordered]@{ LedgerExists = $false; Recorded = @(); Pending = @(); RequiredSettings = @(); Error = $null }
+    $steps = @($Contract.PostChainSteps)
+    if ($steps.Count -eq 0) { return [pscustomobject]$result }
+    $fail = { param($r) $result.Error = ($r.Output -join "`n").Trim(); return [pscustomobject]$result }
+
+    $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT (to_regclass('delta_migrations.applied') IS NOT NULL);"
+    if ($r.ExitCode -ne 0) { return (& $fail $r) }
+    if ((($r.Output -join '').Trim()) -eq 't') {
+        $result.LedgerExists = $true
+        $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql 'SELECT name FROM delta_migrations.applied ORDER BY name;'
+        if ($r.ExitCode -ne 0) { return (& $fail $r) }
+        $result.Recorded = @($r.Output | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    }
+    $result.Pending = @($steps | Where-Object { $result.Recorded -notcontains $_.LedgerName })
+
+    $needed = @()
+    if (@($result.Pending | Where-Object { @($_.Settings) -contains $Script:DeltaLegacySuperAdminPasswordSetting }).Count -gt 0) {
+        $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT (to_regclass('public.super_admin_users') IS NOT NULL);"
+        if ($r.ExitCode -ne 0) { return (& $fail $r) }
+        if ((($r.Output -join '').Trim()) -eq 't') {
+            $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT EXISTS (SELECT 1 FROM public.super_admin_users WHERE password <> '');"
+            if ($r.ExitCode -ne 0) { return (& $fail $r) }
+            if ((($r.Output -join '').Trim()) -eq 't') { $needed += $Script:DeltaLegacySuperAdminPasswordSetting }
+        }
+    }
+    $result.RequiredSettings = $needed
+    return [pscustomobject]$result
+}
+
+function Get-DeltaDisabledSuperAdminAccounts {
+    <#
+      Read-only. The super-admin accounts whose password is empty - i.e.
+      password login disabled, as DELTA's legacy super-admin remediation
+      leaves an account that still used the former default password.
+      Reported to the operator after an upgrade; never changed here.
+      Returns @{ Accounts; Error }.
+    #>
+    param(
+        [Parameter(Mandatory)]$Connection,
+        [Parameter(Mandatory)][string]$DatabaseName
+    )
+    $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT (to_regclass('public.super_admin_users') IS NOT NULL);"
+    if ($r.ExitCode -ne 0) { return [pscustomobject]@{ Accounts = @(); Error = ($r.Output -join "`n").Trim() } }
+    if ((($r.Output -join '').Trim()) -ne 't') { return [pscustomobject]@{ Accounts = @(); Error = $null } }
+    $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT email FROM public.super_admin_users WHERE password = '' ORDER BY email;"
+    if ($r.ExitCode -ne 0) { return [pscustomobject]@{ Accounts = @(); Error = ($r.Output -join "`n").Trim() } }
+    return [pscustomobject]@{ Accounts = @($r.Output | ForEach-Object { "$_".Trim() } | Where-Object { $_ }); Error = $null }
+}
+
 # ---------------------------------------------------------------------------
 # Migration
 # ---------------------------------------------------------------------------
@@ -642,13 +1016,38 @@ function New-DeltaMigrationVerificationScript {
     <#
       The last file of the migration transaction. Raises - and so rolls the
       whole transaction back - unless dts_system_info holds exactly one row
-      at $TargetVersion. $TargetVersion has already passed the strict
-      schema-version pattern, so embedding it is safe.
+      at $TargetVersion AND every name in $RequiredLedgerNames (the
+      contract's post-chain steps) is recorded in delta_migrations.applied.
+      Both inputs have already passed strict patterns (schema version,
+      plain ledger name), so embedding them is safe; anything else is
+      refused here too.
     #>
-    param([Parameter(Mandatory)][string]$TargetVersion)
+    param(
+        [Parameter(Mandatory)][string]$TargetVersion,
+        [AllowEmptyCollection()][string[]]$RequiredLedgerNames = @()
+    )
 
     if ($TargetVersion -notmatch $Script:DeltaSchemaVersionPattern) {
         throw "Refusing to build a verification script for '$TargetVersion'."
+    }
+    $names = @($RequiredLedgerNames | Where-Object { $_ } | Select-Object -Unique)
+    foreach ($n in $names) {
+        if ($n -notmatch $Script:DeltaLedgerNamePattern) { throw "Refusing to build a verification script for ledger name '$n'." }
+    }
+    $ledgerCheck = ''
+    if ($names.Count -gt 0) {
+        $list = ($names | ForEach-Object { "'$_'" }) -join ', '
+        $label = $names -join ', '
+        $ledgerCheck = @"
+
+    IF to_regclass('delta_migrations.applied') IS NULL THEN
+        RAISE EXCEPTION 'DELTA migration verification failed: delta_migrations.applied does not exist, so post-chain step(s) $label were not recorded';
+    END IF;
+    SELECT count(DISTINCT name) INTO recorded FROM delta_migrations.applied WHERE name IN ($list);
+    IF recorded <> $($names.Count) THEN
+        RAISE EXCEPTION 'DELTA migration verification failed: expected post-chain step(s) $label recorded in delta_migrations.applied, found % of $($names.Count)', recorded;
+    END IF;
+"@
     }
     $path = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "delta-migration-verify-$([guid]::NewGuid().ToString('N')).sql"
     $sql = @"
@@ -656,11 +1055,12 @@ DO `$delta_verify`$
 DECLARE
     row_count integer;
     landed text;
+    recorded integer;
 BEGIN
     SELECT count(*), max(version_no) INTO row_count, landed FROM public.dts_system_info;
     IF row_count <> 1 OR landed IS DISTINCT FROM '$TargetVersion' THEN
         RAISE EXCEPTION 'DELTA migration verification failed: expected exactly one dts_system_info row at $TargetVersion, found % row(s), version %', row_count, landed;
-    END IF;
+    END IF;$ledgerCheck
 END
 `$delta_verify`$;
 "@
@@ -677,48 +1077,162 @@ function Invoke-DeltaSchemaMigration {
 
       Re-reads the database first and refuses if it is no longer at the
       version the plan was made for. Returns
-      @{ Succeeded; VersionBefore; VersionAfter; DatabaseChanged; Output }.
+      @{ Succeeded; VersionBefore; VersionAfter; DatabaseChanged;
+         PostChainPending; FailureKind; Output }.
+      Succeeded requires the target version AND, when the contract has
+      post-chain steps, every one of them recorded in the ledger (re-read
+      after the run, on top of the in-transaction verification).
       DatabaseChanged is what recovery decisions key off: $false means the
-      database was verified unchanged after a failure.
+      database was verified unchanged after a failure - same version, and
+      no post-chain ledger row added. FailureKind maps the legacy
+      super-admin remediation's two refusals ('OperatorInputRequired',
+      'OperatorInputIncorrect'); both leave the database unchanged, so the
+      caller may ask again and retry.
+
+      -SessionSettings (setting name -> SecureString) is handed to the one
+      psql process that runs the chain, and to no other call.
     #>
     param(
         [Parameter(Mandatory)]$Connection,
         [Parameter(Mandatory)][string]$DatabaseName,
         [Parameter(Mandatory)]$Contract,
-        [Parameter(Mandatory)]$Plan
+        [Parameter(Mandatory)]$Plan,
+        [hashtable]$SessionSettings
     )
 
     if ($Plan.Action -ne 'Migrate') { throw "Invoke-DeltaSchemaMigration called for a '$($Plan.Action)' plan." }
 
+    $ledgerNames = @($Contract.PostChainSteps | ForEach-Object { $_.LedgerName } | Where-Object { $_ })
     $before = Get-DeltaDatabaseSchemaState -Connection $Connection -DatabaseName $DatabaseName
     if (-not $before.Initialized -or $before.Version -ne $Plan.FromVersion) {
         return [pscustomobject]@{
             Succeeded = $false; VersionBefore = $before.Version; VersionAfter = $before.Version; DatabaseChanged = $false
+            PostChainPending = @(); FailureKind = $null
             Output = @("The database is at '$($before.Version)', not at '$($Plan.FromVersion)' as planned. Nothing was run.")
         }
     }
+    $postBefore = Get-DeltaPostChainState -Connection $Connection -DatabaseName $DatabaseName -Contract $Contract
 
-    $verifyPath = New-DeltaMigrationVerificationScript -TargetVersion $Plan.TargetVersion
-    try {
-        $psql = Join-Path -Path $Connection.BinDirectory -ChildPath 'psql.exe'
-        $run = Invoke-DeltaPgCommand -FilePath $psql -Password $Connection.Password -Arguments @(
+    $verifyPath = New-DeltaMigrationVerificationScript -TargetVersion $Plan.TargetVersion -RequiredLedgerNames $ledgerNames
+    $pgArgs = @{
+        FilePath  = (Join-Path -Path $Connection.BinDirectory -ChildPath 'psql.exe')
+        Password  = $Connection.Password
+        Arguments = @(
             '-h', $Connection.PostgresHost, '-p', $Connection.Port, '-U', $Connection.Username, '-d', $DatabaseName,
             '--no-psqlrc', '--set', 'ON_ERROR_STOP=on', '--single-transaction',
             '-f', $Contract.ChainScriptPath, '-f', $verifyPath)
+    }
+    if ($SessionSettings -and $SessionSettings.Count -gt 0) { $pgArgs.SessionSettings = $SessionSettings }
+    try {
+        $run = Invoke-DeltaPgCommand @pgArgs
     }
     finally {
         Remove-Item -LiteralPath $verifyPath -Force -ErrorAction SilentlyContinue
     }
 
     $after = Get-DeltaDatabaseSchemaState -Connection $Connection -DatabaseName $DatabaseName
-    $succeeded = ($run.ExitCode -eq 0 -and $after.Version -eq $Plan.TargetVersion)
+    $postAfter = Get-DeltaPostChainState -Connection $Connection -DatabaseName $DatabaseName -Contract $Contract
+    $ledgerComplete = ($ledgerNames.Count -eq 0) -or (-not $postAfter.Error -and @($postAfter.Pending).Count -eq 0)
+    $ledgerChanged = ($ledgerNames.Count -gt 0) -and (
+        [bool]$postAfter.Error -or @(@($postAfter.Recorded) | Where-Object { @($postBefore.Recorded) -notcontains $_ }).Count -gt 0)
+    $succeeded = ($run.ExitCode -eq 0 -and $after.Version -eq $Plan.TargetVersion -and $ledgerComplete)
     return [pscustomobject]@{
-        Succeeded       = $succeeded
-        VersionBefore   = $before.Version
-        VersionAfter    = $after.Version
-        DatabaseChanged = ($after.Version -ne $before.Version) -or (-not $after.Reachable)
-        Output          = $run.Output
+        Succeeded        = $succeeded
+        VersionBefore    = $before.Version
+        VersionAfter     = $after.Version
+        DatabaseChanged  = ($after.Version -ne $before.Version) -or (-not $after.Reachable) -or $ledgerChanged
+        PostChainPending = @($postAfter.Pending | ForEach-Object { $_.LedgerName })
+        FailureKind      = $(if ($succeeded) { $null } else { Get-DeltaMigrationFailureKind -Output $run.Output })
+        Output           = $run.Output
     }
+}
+
+function Get-DeltaMigrationFailureKind {
+    <#
+      'OperatorInputRequired' / 'OperatorInputIncorrect' when the psql
+      output carries the legacy super-admin remediation's own refusal;
+      $null for any other failure.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Output)
+    $text = (@($Output) -join "`n")
+    if ($text -match $Script:DeltaRemediationInputRequiredPattern) { return 'OperatorInputRequired' }
+    if ($text -match $Script:DeltaRemediationInputIncorrectPattern) { return 'OperatorInputIncorrect' }
+    return $null
+}
+
+function Read-DeltaLegacySuperAdminPassword {
+    <#
+      Asks the operator for the former default super-admin password that
+      DELTA's legacy super-admin remediation checks. Masked input
+      (Read-Host -AsSecureString); the value is returned as a SecureString
+      and only ever reaches the migration's psql process (PGOPTIONS, via
+      Invoke-DeltaPgCommand). Empty input means cancel: returns $null.
+
+      Interactive only: with no console (a service, a non-interactive
+      host) this stops before anything is run, with the database unchanged.
+    #>
+    param([string]$Reason)
+
+    if (-not [Environment]::UserInteractive) {
+        Stop-Setup 'This database upgrade needs the former default super-admin password, and this session is not interactive, so it cannot be asked for. Nothing was run and the database was not changed. Run the upgrade from an interactive PowerShell console.'
+    }
+
+    Write-Host ''
+    Write-Host 'Operator input required: former default super-admin password' -ForegroundColor Yellow
+    Write-Host ''
+    if ($Reason) { Write-Host $Reason; Write-Host '' }
+    Write-Host 'This DELTA release disables password login for super-admin accounts that'
+    Write-Host 'still use the former default super-admin password. To check the existing'
+    Write-Host 'accounts, enter the former default super-admin password from your'
+    Write-Host 'authorized release records (see the DELTA installation guide).'
+    Write-Host ''
+    Write-Host 'Accounts that use it will have password login disabled; no other account'
+    Write-Host 'is changed. The value is passed only to the database for this check. It is'
+    Write-Host 'not displayed, logged or saved.'
+    Write-Host ''
+    Write-Host 'Press Enter without a value to cancel. The database will not be changed.'
+    Write-Host ''
+    try {
+        $value = Read-Host -Prompt 'Former default super-admin password' -AsSecureString
+    }
+    catch {
+        Stop-Setup "The former default super-admin password could not be asked for ($($_.Exception.Message)). Nothing was run and the database was not changed. Run the upgrade from an interactive PowerShell console."
+    }
+    if (-not $value -or $value.Length -eq 0) { return $null }
+    return $value
+}
+
+# ---------------------------------------------------------------------------
+# Administrator account
+# ---------------------------------------------------------------------------
+
+function Get-DeltaAdminAccountUpsertSql {
+    <#
+      The psql script that creates the DELTA administrator account or, when
+      it already exists, sets its password - the one statement both the
+      fresh-install step (init_db.ps1) and the operator-confirmed reset
+      flow (setup.ps1) run. Since DELTA 0.3.4 the schema no longer seeds an
+      administrator, so an UPDATE alone finds nothing on a fresh database.
+
+      The password never appears in the script: psql's \getenv imports it
+      from $PasswordVariable (set by the caller for that one psql process
+      only) and the quoted :'password' form escapes it as a literal. The
+      email is a fixed installer value, quoted here. RETURNING email gives
+      the caller exactly one row to verify.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Email,
+        [string]$PasswordVariable = 'DELTA_ADMIN_NEW_PASSWORD'
+    )
+    if ($PasswordVariable -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "Invalid environment variable name '$PasswordVariable'." }
+    $escapedEmail = $Email.Replace("'", "''")
+    return @(
+        "\getenv password $PasswordVariable"
+        'INSERT INTO public.super_admin_users (first_name, last_name, email, password)'
+        "VALUES ('admin', 'admin', '$escapedEmail', crypt(:'password', gen_salt('bf', 10)))"
+        'ON CONFLICT (email) DO UPDATE SET password = EXCLUDED.password'
+        'RETURNING email;'
+    )
 }
 
 # ---------------------------------------------------------------------------
