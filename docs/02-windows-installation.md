@@ -187,8 +187,8 @@ The completion screen shows the runtime before and after, the schema before and 
 
 | Where it stopped | Database | What setup does / tells you |
 |---|---|---|
-| Before step 7 | unchanged | Nothing was deployed: the new artifact was only staged. If DELTA was stopped, setup says so and gives the start command. |
-| Steps 7-8, migration failed or never ran | **verified unchanged** (the transaction rolled back) | **Restores the previous application files automatically** from the verified backup, then gives the start command. This is safe because files and database match again. |
+| Before step 7 | unchanged | Nothing was deployed: the new artifact was only staged. If this run stopped a service-managed DELTA, setup restarts it under the rules below; otherwise it says DELTA is stopped and gives the start command. |
+| Steps 7-8, migration failed or never ran | **verified unchanged** (the transaction rolled back) | **Restores the previous application files automatically** from the verified backup. This is safe because files and database match again. Then it restarts DELTA under the rules below, or gives the start command. |
 | After the migration committed (activation or startup failed) | **changed** | Never rolls the code back on its own: the previous version does not match the new schema. Offers (A) fix forward: fix the cause and re-run setup, which finds the schema current. Or (B) full rollback: stop, `pg_restore --clean --if-exists --create` the dump, restore `runtime\`, restore the previous launch mode, start. |
 
 The **launch mode** is restored together with the files, whether automatically or by the printed rollback. The service definition is generated against the deployed `node_modules`, so a definition written for the new runtime may not start the previous one.
@@ -196,6 +196,26 @@ The **launch mode** is restored together with the files, whether automatically o
 - `service\` is part of the runtime backup, but the file mirror never deletes it on its own.
 - If the backup holds `service\` (a service-managed deployment), those service files are restored.
 - If it does not (a legacy deployment from installer v1.0.11 or earlier), the `DeltaApp` service registered by the update is removed, and DELTA is started the way it ran before.
+
+**Restarting after recovery** (`Resume-DeltaAfterFailureRecovery`). Setup restarts DELTA only when it can prove that the previous deployment is back exactly as it was. Every one of these must hold:
+
+- this run stopped DELTA, and DELTA was running as the `DeltaApp` service;
+- the previous files were restored and verified, or were never replaced;
+- the database is verified unchanged, and when read again it is at the schema it had before;
+- the runtime's package version is the one deployed before;
+- the service is still registered.
+
+Setup then starts the service and runs the same startup check as a deployment: process, then port, then HTTP.
+
+| Outcome | Reported as |
+|---|---|
+| Healthy | "has been RESTARTED on the restored previous version", with the runtime, schema and port. |
+| Start or health check fails | **RECOVERY INCOMPLETE**: files and database are restored, but DELTA is not running. The error and the start command are shown. |
+| Any precondition not proven (database unreadable or at another schema, runtime mismatch, files not restored, no PostgreSQL credential collected in this run, ...) | Not restarted (fail closed). The reason is printed with the start command. Recovery never prompts. |
+| DELTA was stopped before the run | Stays stopped. |
+| Legacy launch mode (no service; installer v1.0.11 and earlier) | Never started by the installer, and no service is created for it. Start it with `start.bat` as before. |
+
+This was found on the WS2022 test VM (December 2026): a service-managed update that failed at the 0.3.4 remediation was rolled back and restored, but left Stopped.
 
 ### DELTA 0.3.4: legacy super-admin remediation and the administrator account
 

@@ -1131,6 +1131,121 @@ $Script:Console.Clear()
 Invoke-DeltaFailureRecovery
 Assert-Equal -Name 'G9. a failed main-menu action (never reached deployment) prints no recovery text' -Expected 0 -Actual $Script:Console.Count
 
+# G9b. Restart after recovery (WS2022 VM run 20261215-174823: a service-managed
+#      update failed at the remediation, was rolled back and restored, and was
+#      left Stopped). Restart only what this run stopped, only when the restored
+#      runtime/database pair is verified, and health-check it. Child scope: the
+#      stubs below do not leak into later sections.
+. ([scriptblock]::Create((Import-FunctionFromScript -Path $setupPath -FunctionName 'Resume-DeltaAfterFailureRecovery')))
+$savedSkip = $Script:DeltaSkipManagedInstanceRestart
+$Script:DeltaSkipManagedInstanceRestart = $false
+& {
+    $R = @{ Db = $null; StartThrows = $false; HealthThrows = $false; ServiceStatus = 'Running'; Starts = 0; Health = 0; Prompts = 0; VersionAtStart = @() }
+    function Get-DeltaDatabaseSchemaState { param($Connection, $DatabaseName) return $R.Db }
+    function Start-DeltaWindowsService { $R.Starts++; $R.VersionAtStart += (Get-DeltaDeployedRuntimeVersion -AppRoot $Script:DeltaRuntimeRoot); if ($R.StartThrows) { throw 'Failed to start the DELTA service: access denied' } }
+    function Confirm-DeltaRuntimeStarted { $R.Health++; if ($R.HealthThrows) { throw 'DELTA did not start listening on port 3000 within 60 seconds.' } }
+    function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Status = $R.ServiceStatus } }
+    function Resolve-DeltaBackendPort { $Script:DeltaBackendPort = 3000 }
+    function Read-PostgresSuperuserPassword { $R.Prompts++; throw 'recovery must never prompt' }
+    $dbAt = { param($v) [pscustomobject]@{ Reachable = $true; Exists = $true; Initialized = $true; Version = $v; Error = $null } }
+    $savedPw = Get-Variable -Name PostgresSuperuserPassword -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    $Script:PostgresSuperuserPassword = ConvertTo-SecureString -String 'g9b-not-a-real-password' -AsPlainText -Force
+    $Script:FakeServiceInstalled = $true
+    $Script:DeltaRuntimeRoot = $app9
+    $mk = { param([hashtable]$Set = @{})
+        $s = New-DeltaDeploymentState
+        $s.ArtifactStaged = $true; $s.AppWasRunning = $true; $s.AppStopped = $true; $s.StoppedLaunchMode = 'Service'
+        $s.FilesReplaced = $true; $s.RuntimeBackup = $bk9; $s.RuntimeRestored = $true; $s.RestoredLaunchMode = 'Service'
+        $s.DeployedVersionBefore = '0.2.3'; $s.DatabaseName = 'delta_db'; $s.DatabaseVersionBefore = '0.2.3'; $s.DatabaseMutationStarted = $true
+        foreach ($k in $Set.Keys) { $s[$k] = $Set[$k] }
+        return $s }
+    $try = { param([hashtable]$Set = @{}) $R.Starts = 0; $R.Health = 0; $s = & $mk $Set; Resume-DeltaAfterFailureRecovery -State $s -AppRoot $app9; return $s }
+
+    $R.Db = & $dbAt '0.2.3'
+    $s = & $try
+    Assert-True -Name 'G9b. service was running, files restored, runtime and schema verified as before: restarted and health-checked' -Condition ($s.AppRestart -eq 'Restarted' -and $R.Starts -eq 1 -and $R.Health -eq 1)
+    $text = (Get-DeltaRecoveryGuidance -State $s -AppRoot $app9 -ServiceInstalled $true -BinDirectory 'C:\PG\bin') -join "`n"
+    Assert-True -Name 'G9b. ... reported as RESTARTED on the restored version, not "NOT running"' -Condition ($text -match 'RESTARTED on the restored previous version' -and $text -notmatch 'NOT running now')
+
+    $s = & $try @{ FilesReplaced = $false; RuntimeRestored = $false; RestoredLaunchMode = $null; RuntimeBackup = $null }
+    Assert-True -Name 'G9b. failure before any file was replaced: the untouched deployment is restarted' -Condition ($s.AppRestart -eq 'Restarted' -and $R.Starts -eq 1)
+
+    $s = & $try @{ AppWasRunning = $false; AppStopped = $false; StoppedLaunchMode = $null }
+    Assert-True -Name 'G9b. DELTA was stopped before this run: stays stopped' -Condition ($s.AppRestart -eq 'NotApplicable' -and $R.Starts -eq 0)
+
+    $s = & $try @{ StoppedLaunchMode = 'Legacy'; RestoredLaunchMode = 'Legacy' }
+    $text = (Get-DeltaRecoveryGuidance -State $s -AppRoot $app9 -ServiceInstalled $false -BinDirectory 'C:\PG\bin') -join "`n"
+    Assert-True -Name 'G9b. legacy launch mode: never started by the installer, start.bat printed' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0 -and $s.AppRestartReason -match 'legacy' -and $text -match 'start\.bat' -and $text -match 'not restarted automatically')
+
+    $s = & $try @{ RuntimeRestored = $false; RuntimeRestoreError = 'robocopy exit 8' }
+    Assert-True -Name 'G9b. files replaced but the restore failed: not restarted (fail closed)' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0)
+    $s = & $try @{ DatabaseChanged = $true }
+    Assert-True -Name 'G9b. database changed: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0)
+    $s = & $try @{ FreshMoveBackup = 'C:\DELTA-moved' }
+    Assert-True -Name 'G9b. previous deployment moved aside: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0)
+    $s = & $try @{ DeployedVersionBefore = '0.2.2' }
+    Assert-True -Name 'G9b. restored runtime is not the version deployed before: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0 -and $s.AppRestartReason -match '0\.2\.3' -and $s.AppRestartReason -match '0\.2\.2')
+
+    $R.Db = & $dbAt '0.3.4'
+    $s = & $try
+    Assert-True -Name 'G9b. database re-read at another schema: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0 -and $s.AppRestartReason -match 'schema 0\.2\.3')
+    $R.Db = [pscustomobject]@{ Reachable = $false; Exists = $false; Initialized = $false; Version = $null; Error = 'connection refused' }
+    $s = & $try
+    Assert-True -Name 'G9b. database unreadable: not restarted, reason given' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0 -and $s.AppRestartReason -match 'connection refused')
+    $R.Db = & $dbAt '0.2.3'
+
+    $pw = $Script:PostgresSuperuserPassword; $Script:PostgresSuperuserPassword = $null
+    $s = & $try
+    Assert-True -Name 'G9b. no PostgreSQL credential in this run: not restarted, and never prompts' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0 -and $R.Prompts -eq 0)
+    $Script:PostgresSuperuserPassword = $pw
+
+    $Script:FakeServiceInstalled = $false
+    $s = & $try
+    Assert-True -Name 'G9b. DeltaApp service not registered: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0)
+    $Script:FakeServiceInstalled = $true
+
+    $R.StartThrows = $true
+    $s = & $try
+    $text = (Get-DeltaRecoveryGuidance -State $s -AppRoot $app9 -ServiceInstalled $true -BinDirectory 'C:\PG\bin') -join "`n"
+    Assert-True -Name 'G9b. service start fails: reported distinctly as RECOVERY INCOMPLETE' -Condition ($s.AppRestart -eq 'Failed' -and $text -match 'RECOVERY INCOMPLETE' -and $text -match 'access denied' -and $text -match 'NOT running now')
+    $R.StartThrows = $false
+    $R.HealthThrows = $true
+    $s = & $try
+    Assert-True -Name 'G9b. started but not healthy (port/HTTP): Failed, not Restarted' -Condition ($s.AppRestart -eq 'Failed' -and $R.Health -eq 1 -and $s.AppRestartReason -match 'did not start listening')
+    $R.HealthThrows = $false
+    $R.ServiceStatus = 'Stopped'
+    $s = & $try
+    Assert-True -Name 'G9b. healthy probe but the service is not Running: Failed' -Condition ($s.AppRestart -eq 'Failed')
+    $R.ServiceStatus = 'Running'
+
+    $Script:DeltaSkipManagedInstanceRestart = $true
+    $s = & $try
+    Assert-True -Name 'G9b. restart declined for this run: not restarted' -Condition ($s.AppRestart -eq 'NotAttempted' -and $R.Starts -eq 0)
+    $Script:DeltaSkipManagedInstanceRestart = $false
+
+    # End to end through Invoke-DeltaFailureRecovery: service-managed deployment.
+    $appS = New-FakeAppRoot -Name 'app-g9b-service'
+    Write-TextFile -Path (Join-Path $appS 'service\DeltaApp.xml') -Text '<service>old</service>'
+    $bkS = Join-Path $Script:Sandbox 'app-g9b-backups\stamp\runtime'
+    Backup-DeltaRuntimeFiles -AppRoot $appS -Destination $bkS
+    Write-TextFile -Path (Join-Path $appS 'package.json') -Text '{ "version": "0.3.4" }'
+    Write-TextFile -Path (Join-Path $appS 'build\server\index.js') -Text 'NEW server 0.3.4'
+    Write-TextFile -Path (Join-Path $appS 'service\DeltaApp.xml') -Text '<service>new</service>'
+    $Script:DeltaRuntimeRoot = $appS
+    $R.Starts = 0; $R.Health = 0; $R.VersionAtStart = @()
+    $Script:DeltaDeploymentState = & $mk @{ RuntimeBackup = $bkS; RuntimeRestored = $false; RestoredLaunchMode = $null }
+    $Script:Console.Clear()
+    Invoke-DeltaFailureRecovery
+    $st = $Script:DeltaDeploymentState
+    Assert-True -Name 'G9b. end to end: files restored (service files too), then restarted on the restored 0.2.3' -Condition ($st.RuntimeRestored -and $st.RestoredLaunchMode -eq 'Service' -and $st.AppRestart -eq 'Restarted' -and @($R.VersionAtStart) -join ',' -eq '0.2.3' -and (Get-Content (Join-Path $appS 'service\DeltaApp.xml') -Raw) -eq '<service>old</service>')
+    Assert-True -Name 'G9b. end to end: console says restarted' -Condition (($Script:Console -join "`n") -match 'RESTARTED on the restored previous version')
+
+    $Script:PostgresSuperuserPassword = $savedPw
+    $Script:FakeServiceInstalled = $false
+    $Script:DeltaRuntimeRoot = $app9
+}
+$Script:DeltaSkipManagedInstanceRestart = $savedSkip
+
 # G10. Assert-DeltaStagedArtifactContract
 . ([scriptblock]::Create((Import-FunctionFromScript -Path $setupPath -FunctionName 'Assert-DeltaStagedArtifactContract')))
 $Script:DeltaDeploymentState = New-DeltaDeploymentState
@@ -1147,6 +1262,10 @@ Assert-True -Name 'G10. package/schema difference is explained' -Condition (($Sc
 # ---------------------------------------------------------------------------
 
 $setupText = Get-Content -LiteralPath $setupPath -Raw
+$recText = Import-FunctionFromScript -Path $setupPath -FunctionName 'Invoke-DeltaFailureRecovery'
+Assert-True -Name 'H. failure recovery restarts only through Resume-DeltaAfterFailureRecovery, after the restore' -Condition ($recText.IndexOf('Restore-DeltaRuntimeFiles') -gt 0 -and $recText.IndexOf('Resume-DeltaAfterFailureRecovery') -gt $recText.IndexOf('Restore-DeltaRuntimeFiles') -and $recText -notmatch 'Start-DeltaWindowsService|Start-Service')
+$suspText = Import-FunctionFromScript -Path $setupPath -FunctionName 'Suspend-DeltaRuntimeForDeployment'
+Assert-True -Name 'H. the suspension records how the stopped DELTA was launched (service or legacy)' -Condition ($suspText -match [regex]::Escape('StoppedLaunchMode = if ($serviceRunning) { ''Service'' } else { ''Legacy'' }'))
 $errors = $null; $tokens = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($setupPath, [ref]$tokens, [ref]$errors)
 $topTry = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[-1]

@@ -6258,7 +6258,10 @@ Re-run setup.ps1 and choose to stop DELTA when prompted, or stop it yourself fir
 '@
     }
 
-    if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.AppWasRunning = $true }
+    if ($Script:DeltaDeploymentState) {
+        $Script:DeltaDeploymentState.AppWasRunning = $true
+        $Script:DeltaDeploymentState.StoppedLaunchMode = if ($serviceRunning) { 'Service' } else { 'Legacy' }
+    }
 
     Write-Host ''
     Write-Step 'Stopping DELTA before deployment...'
@@ -6445,6 +6448,7 @@ function New-DeltaDeploymentState {
         DeployedVersionBefore   = $null
         AppWasRunning           = $false
         AppStopped              = $false
+        StoppedLaunchMode       = $null    # Service | Legacy: how the DELTA this run stopped was running
         DatabaseName            = $null
         DatabaseVersionBefore   = $null
         DatabaseAction          = $null
@@ -6461,6 +6465,8 @@ function New-DeltaDeploymentState {
         RuntimeRestored         = $false
         RuntimeRestoreError     = $null
         RestoredLaunchMode      = $null
+        AppRestart              = $null    # Restarted | Failed | NotAttempted | NotApplicable (Resume-DeltaAfterFailureRecovery)
+        AppRestartReason        = $null
     }
 }
 
@@ -7153,7 +7159,21 @@ function Get-DeltaRecoveryGuidance {
 
         if ($State.AppStopped) {
             $lines += ''
-            $lines += "DELTA was stopped for this update and is NOT running now. Start it: $start"
+            $restartReason = if ($State.AppRestartReason) { $State.AppRestartReason } else { 'no automatic restart was attempted' }
+            switch ($State.AppRestart) {
+                'Restarted' {
+                    $lines += "DELTA was stopped for this update and has been RESTARTED on the restored previous version: $($State.AppRestartReason)."
+                }
+                'Failed' {
+                    $lines += 'RECOVERY INCOMPLETE: the database and the previous application files are restored and verified, but restarting DELTA FAILED:'
+                    $lines += "  $($State.AppRestartReason)"
+                    $lines += "DELTA is NOT running now. Check the startup logs, then start it: $start"
+                }
+                default {
+                    $lines += "DELTA was stopped for this update and is NOT running now. It was not restarted automatically because $restartReason."
+                    $lines += "Start it when it is safe to: $start"
+                }
+            }
         }
         elseif ($State.AppWasRunning) {
             $lines += ''
@@ -7166,6 +7186,103 @@ function Get-DeltaRecoveryGuidance {
         $lines += "Backups and RECOVERY.txt: $($State.BackupDirectory)"
     }
     return $lines
+}
+
+function Resume-DeltaAfterFailureRecovery {
+    <#
+      After Invoke-DeltaFailureRecovery restored the previous application
+      files, restarts the DELTA that THIS run stopped - but only when every
+      fact proves the restored deployment is exactly the pair that was
+      running before (fail closed otherwise):
+
+        - this run stopped a running DELTA (AppWasRunning and AppStopped),
+          and it was running as the DeltaApp service (StoppedLaunchMode);
+        - the previous files were restored AND verified (RuntimeRestored),
+          or were never replaced (the failure came before deployment);
+        - the database is verified unchanged (not DatabaseChanged, not
+          Activated) and, read again now, is at the schema it had before;
+        - the restored runtime's package version is the one deployed before;
+        - the restored launch mode is the DeltaApp service, still registered.
+
+      Then the service is started and health-checked by the same
+      Confirm-DeltaRuntimeStarted used for a deployment (process, port,
+      HTTP). Result in $State.AppRestart: Restarted | Failed (a restart was
+      attempted and did not come up healthy - reported as recovery
+      incomplete) | NotAttempted (a precondition is not proven; the reason
+      is in AppRestartReason) | NotApplicable (DELTA was not running before
+      this run: it stays stopped). Never throws and never prompts: the
+      database is read only with the credential this run already holds.
+
+      A legacy deployment (no DeltaApp service, installer v1.0.11 and
+      earlier) is never started by the installer, and no service is created
+      for it: Restore-DeltaServiceLaunchMode has already removed the one
+      this run registered, and its start command is printed instead.
+      (WS2022 VM run 20261215-174823: a service-managed 0.3.3 update failed
+      at the remediation, was rolled back and restored, and was left
+      Stopped.)
+    #>
+    param([Parameter(Mandatory)]$State, [AllowNull()][string]$AppRoot)
+
+    $set = { param($result, $reason) $State.AppRestart = $result; $State.AppRestartReason = $reason }
+    # StrictMode-safe reads: none of these is guaranteed to be set when a run fails early.
+    $scriptValue = { param($name) Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue }
+    $pgPassword = & $scriptValue 'PostgresSuperuserPassword'
+    if (-not ($State.AppWasRunning -and $State.AppStopped)) { & $set 'NotApplicable' 'DELTA was not running before this run'; return }
+    if (-not $AppRoot) { & $set 'NotAttempted' 'the application directory is not known'; return }
+    if ($State.FilesReplaced -and -not $State.RuntimeRestored) { & $set 'NotAttempted' 'the previous application files were not restored and verified'; return }
+    if ($State.FreshMoveBackup) { & $set 'NotAttempted' 'the previous deployment was moved aside (Completely fresh installation)'; return }
+    if ($State.DatabaseChanged -or $State.Activated) { & $set 'NotAttempted' 'the database is not verified unchanged'; return }
+    if ($State.StoppedLaunchMode -ne 'Service' -or ($State.FilesReplaced -and $State.RestoredLaunchMode -ne 'Service')) { & $set 'NotAttempted' 'the previous deployment ran without the DeltaApp service (legacy launch mode), which the installer does not start'; return }
+    if (& $scriptValue 'DeltaSkipManagedInstanceRestart') { & $set 'NotAttempted' 'restarting DELTA was declined for this run'; return }
+
+    $serviceInstalled = $false
+    try { $serviceInstalled = [bool](Test-DeltaServiceInstalled) } catch { & $set 'NotAttempted' "the $($Script:DeltaServiceName) service state could not be read: $($_.Exception.Message)"; return }
+    if (-not $serviceInstalled) { & $set 'NotAttempted' "the $($Script:DeltaServiceName) service is not registered"; return }
+
+    $runtime = $null
+    try { $runtime = Get-DeltaDeployedRuntimeVersion -AppRoot $AppRoot } catch { $runtime = $null }
+    if (-not $State.DeployedVersionBefore -or -not $runtime -or $runtime -ne $State.DeployedVersionBefore) {
+        & $set 'NotAttempted' "the restored runtime ($(if ($runtime) { $runtime } else { 'unreadable' })) is not verified to be the one deployed before this run ($(if ($State.DeployedVersionBefore) { $State.DeployedVersionBefore } else { 'unknown' }))"
+        return
+    }
+
+    if (-not $State.DatabaseName -or -not $State.DatabaseVersionBefore) { & $set 'NotAttempted' 'the database schema before this run is not known'; return }
+    if (-not $pgPassword) { & $set 'NotAttempted' "database '$($State.DatabaseName)' could not be re-checked (no PostgreSQL credential was collected in this run)"; return }
+    $dbVersion = $null; $dbError = $null
+    try {
+        $bin = $null
+        $pg = Find-PostgresInstallation
+        if ($pg.Found -and $pg.PsqlPath) { $bin = Split-Path -Path $pg.PsqlPath -Parent }
+        if (-not $bin) { throw 'psql.exe was not found' }
+        $connection = New-DeltaPgConnection -BinDirectory $bin -PostgresHost (& $scriptValue 'PostgresHost') -Port (& $scriptValue 'PostgresPort') `
+            -Username (& $scriptValue 'PostgresSuperuser') -Password $pgPassword
+        $db = Get-DeltaDatabaseSchemaState -Connection $connection -DatabaseName $State.DatabaseName
+        if ($db.Error) { $dbError = $db.Error } elseif (-not $db.Exists -or -not $db.Initialized) { $dbError = 'the database or its dts_system_info table is missing' } else { $dbVersion = $db.Version }
+    }
+    catch { $dbError = $_.Exception.Message }
+    if ($dbVersion -ne $State.DatabaseVersionBefore) {
+        & $set 'NotAttempted' "database '$($State.DatabaseName)' could not be verified at schema $($State.DatabaseVersionBefore) ($(if ($dbError) { $dbError } else { "read: $dbVersion" }))"
+        return
+    }
+
+    Write-Host ''
+    Write-Step "Restarting DELTA: runtime $runtime on database schema $dbVersion, both verified as before this run..."
+    try {
+        if (-not (& $scriptValue 'DeltaBackendPort')) {
+            if (-not (& $scriptValue 'DeltaEnvPath')) { $Script:DeltaEnvPath = Join-Path -Path $AppRoot -ChildPath '.env' }
+            Resolve-DeltaBackendPort
+        }
+        Start-DeltaWindowsService
+        Confirm-DeltaRuntimeStarted
+        $service = Get-Service -Name $Script:DeltaServiceName -ErrorAction SilentlyContinue
+        if (-not $service -or $service.Status -ne 'Running') { throw "the $($Script:DeltaServiceName) service is $(if ($service) { $service.Status } else { 'not found' }) after startup" }
+        & $set 'Restarted' "runtime $runtime on schema $dbVersion; $($Script:DeltaServiceName) running; HTTP responding on port $($Script:DeltaBackendPort)"
+        Write-Success '    DELTA restarted on the restored version and responding.'
+    }
+    catch {
+        & $set 'Failed' "$($_.Exception.Message)"
+        Write-Host "    Automatic restart FAILED: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
 }
 
 function Invoke-DeltaFailureRecovery {
@@ -7202,6 +7319,13 @@ function Invoke-DeltaFailureRecovery {
                 $state.RuntimeRestoreError = $_.Exception.Message
                 Write-Host "    Automatic restore failed: $($_.Exception.Message)" -ForegroundColor Yellow
             }
+        }
+
+        # Restart only what this run stopped, only once the restored pair is
+        # verified (Resume-DeltaAfterFailureRecovery); never throws.
+        if ($state.AppStopped -and -not $state.Activated) {
+            try { Resume-DeltaAfterFailureRecovery -State $state -AppRoot $Script:DeltaRuntimeRoot }
+            catch { $state.AppRestart = 'Failed'; $state.AppRestartReason = $_.Exception.Message }
         }
 
         $bin = $null
