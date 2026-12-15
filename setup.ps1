@@ -264,6 +264,11 @@ $Script:PostgresReuseMode = $false
 # Test-PostGISInstallerIntegrity. Re-verify the version/build at
 # https://download.osgeo.org/postgis/windows/pg<major>/ before bumping
 # POSTGIS_VERSION/POSTGIS_INSTALLER/POSTGIS_URL in .env.installer.
+# OSGeo moves a superseded build, unchanged, from pg<major>/ to
+# pg<major>/archive/ (its .md5 alongside) when a newer one is published -
+# 3.6.2-1 for pg17 moved when 3.7.0-2 appeared (old URL HTTP 404, seen
+# 2026-12-15). A pinned build that is no longer the newest is therefore
+# pinned at its archive/ URL; the checksum URL follows POSTGIS_URL.
 $Script:RequiredPostGISVersion = $Script:InstallerConfig.POSTGIS_VERSION
 $Script:PostGISDownloadUrl     = $Script:InstallerConfig.POSTGIS_URL
 $Script:PostGISChecksumUrl     = "$($Script:PostGISDownloadUrl).md5"
