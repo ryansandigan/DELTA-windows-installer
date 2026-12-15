@@ -114,6 +114,10 @@ The 0.3.4 post-chain step `20261209120000_disable_legacy_super_admin_password.sq
 
 **How the value travels.** Only to the one `psql` process that runs the migration, as `PGOPTIONS="-c delta.legacy_super_admin_password=<value>"`. `Invoke-DeltaPgCommand` sets it exactly the way it sets `PGPASSWORD`: escaped as libpq requires (every backslash doubled, every whitespace character backslash-escaped), appended to any `PGOPTIONS` the operator already had, and restored or removed in a `finally` block on success, a non-zero exit and an exception alike. It is never on a command line, in a file, in a log or on the console, and any captured client output containing it (plain or escaped) is redacted. The value should be ASCII: `PGOPTIONS` passes through the process environment, where non-ASCII characters may not survive the Windows code-page conversion.
 
+**Backups.** `setup.ps1` takes and verifies a `pg_dump` backup before every migration, a post-chain-only one included. A **standalone** `upgrade_database.ps1` run (Mode 2) still does not take its own backup: it asks the operator to confirm that one exists, exactly as in v1.0.14. Take and verify one before running it.
+
+**Live testing.** `tools\test-delta-database-migration.ps1 -LiveDatabase` (disposable machines only, scratch databases named by `-ScratchPrefix`) exercises all of the above against a real PostgreSQL: no input, wrong input, retry, a database at the target with the ledger row missing, re-run idempotence and the administrator statement, each migration attempt behind a verified backup. The correct former default value is accepted only interactively, as a masked prompt (`-PromptLegacySuperAdminPassword`) or a SecureString from an interactive caller (`-LegacySuperAdminPassword`). Without it, those cases are reported as skipped, never as passed.
+
 **After the upgrade**, accounts with an empty password (password login disabled) are listed. The upgrade never resets, recreates or re-enables an account. `setup.ps1` offers, after an update has completed and been verified, to run the existing *Reset administrator password* flow; the default is No, and the flow keeps its own confirmation.
 
 ### Administrator account
@@ -127,7 +131,7 @@ ON CONFLICT (email) DO UPDATE SET password = EXCLUDED.password
 RETURNING email;
 ```
 
-The email stays the fixed `admin@admin.com`. The password reaches psql via `\getenv` from an environment variable set for that one process, never inline. With a 0.3.3 schema the row exists and only its password changes; with a 0.3.4 schema it is created. The reset flow, when the account does not exist, **offers** to create it (explicit yes, default No) instead of stopping.
+The email stays the fixed `admin@admin.com`. The password reaches psql via `\getenv` from an environment variable set for that one process, never inline. At a fresh install, `init_db.ps1` asks how to set it: **1. Generate a secure password (recommended, the default on Enter)**, which is the same CSPRNG generator and 20-character length as the reset flow, shown once after the account is stored; or **2. Enter a password** (typed twice, never echoed). With a 0.3.3 schema the row exists and only its password changes; with a 0.3.4 schema it is created. The reset flow, when the account does not exist, **offers** to create it (explicit yes, default No) instead of stopping.
 
 PostgreSQL DDL is transactional. None of the official step files (0.2.3 through 0.3.3), nor the 0.3.4 pre-release step and post-chain files, uses a statement that cannot run inside a transaction block. They were checked for: VACUUM, CONCURRENTLY, ALTER TYPE ... ADD VALUE, explicit BEGIN/COMMIT, and psql meta-commands. A future artifact that needs one would fail and roll back, not half-apply.
 
