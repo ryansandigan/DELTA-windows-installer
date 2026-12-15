@@ -148,9 +148,9 @@ Since installer **v1.0.14**, an install or update changes nothing on the server 
 | 3 | `Resolve-NodeJsRuntimePlan` (see above) | Nothing yet. |
 | 4 | `Invoke-DeltaEarlyDatabasePreflight`: read-only. Uses the existing `.env`'s `DATABASE_URL` to read the database's schema and plan against the staged artifact | Nothing. A database the artifact cannot carry (newer, unknown version, broken chain) stops setup **before DELTA is stopped**. If the database cannot be reached here, the check is deferred to step 6. |
 | 5 | Suspend DELTA, choose the lifecycle, install Node.js / PostgreSQL / PostGIS | Prerequisites only. |
-| 6 | `Resolve-DeltaDatabasePlan`: the authoritative decision (database name, Upgrade / Recreate / Keep / Initialize) and plan. Then `New-DeltaDeploymentBackup` | Backups only. Blocked plans, a declined Recreate, Keep with a mismatched schema, and any failed backup all stop setup here. |
+| 6 | `Resolve-DeltaDatabasePlan`: the authoritative decision (database name, Upgrade / Recreate / Keep / Initialize) and plan, including the database's post-chain ledger (a database at the target schema with a post-chain step not yet recorded is a post-chain-only Migrate). Then `New-DeltaDeploymentBackup` | Backups only. Blocked plans, a declined Recreate, Keep with a mismatched schema or a pending post-chain step, and any failed backup all stop setup here. If the migration will need the former default super-admin password, setup says so here. |
 | 7 | `Install-DeltaRuntime`, dependencies, directories | **First change to the deployment.** |
-| 8 | `Complete-DatabaseSetup` carries out the plan. The deployed SQL must match the verified staged copy | The migration runs in **one transaction**, verified before commit (see [04](04-database.md#the-installers-schema-gate-v1014-artifact-driven)). |
+| 8 | `Complete-DatabaseSetup` carries out the plan. The deployed SQL must match the verified staged copy | The migration runs in **one transaction**, verified before commit: target version **and** post-chain ledger (see [04](04-database.md#the-installers-schema-gate-v1014-artifact-driven)). The operator may be asked for the former default super-admin password here ([04](04-database.md#post-chain-steps-and-operator-input-delta-034)). |
 | 9 | Start, then `Confirm-DeltaRuntimeStarted` (process, port, HTTP), then `Confirm-DeltaDeploymentActivated` | Activation. |
 
 **Backups** go to `<AppRoot>-backups\<yyyy-MM-dd-HHmmss>\` (`C:\DELTA-backups\...` by default):
@@ -164,7 +164,7 @@ Backups are never deleted automatically.
 **Activation is verified, not assumed.** "Update complete" is reported, and `RuntimeVersion`/`SchemaVersion` are recorded under `HKLM\SOFTWARE\PreventionWeb\DELTA`, only after these checks pass:
 
 - the deployed runtime has the verified artifact's package version and database-contract fingerprint;
-- the database is at the artifact's schema;
+- the database is at the artifact's schema, with every post-chain step recorded in `delta_migrations.applied`;
 - the service, when service-managed, is running;
 - DELTA answers over HTTP.
 
@@ -183,6 +183,16 @@ The **launch mode** is restored together with the files, whether automatically o
 - `service\` is part of the runtime backup, but the file mirror never deletes it on its own.
 - If the backup holds `service\` (a service-managed deployment), those service files are restored.
 - If it does not (a legacy deployment from installer v1.0.11 or earlier), the `DeltaApp` service registered by the update is removed, and DELTA is started the way it ran before.
+
+### DELTA 0.3.4: legacy super-admin remediation and the administrator account
+
+DELTA 0.3.4 ships a post-chain step that disables password login for super-admin accounts still using the former default password, and its schema no longer seeds `admin@admin.com`. What that means for each path:
+
+- **Fresh install / Recreate.** `init_db.ps1` restores the schema (the step only records itself, since there is no account yet), verifies the ledger row, then **creates** `admin@admin.com` with the password the operator enters (`INSERT ... ON CONFLICT (email) DO UPDATE`). Details: [04 §Administrator account](04-database.md#administrator-account).
+- **Update.** When the step has not run yet and the database has super-admin accounts with a password, the migration asks for the **former default super-admin password** from the operator's authorized release records (DELTA installation guide). The input is masked, it is passed only to that one `psql` process, and it is never shown, logged or saved. A wrong value or no value rolls the whole migration back, with the database unchanged, and the operator can retry (3 attempts). Empty input cancels. A non-interactive session stops before migrating. Details: [04 §Post-chain steps and operator input](04-database.md#post-chain-steps-and-operator-input-delta-034).
+- **After an update.** If any super-admin account was left without password login, the completion screen lists it and **offers** the *Reset administrator password* flow. The default is No. The update itself never resets, recreates or re-enables an account.
+- **Reset administrator password** (main menu). It sets a new password, which also re-enables an account the remediation disabled. If `admin@admin.com` does not exist, it offers to create it (explicit yes) instead of stopping.
+
 ## Reusing an existing PostgreSQL installation
 
 When `setup.ps1` finds a PostgreSQL installation matching the required major version (16.x) with its service already running, it does not silently skip past it — it asks:
