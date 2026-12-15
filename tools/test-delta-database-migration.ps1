@@ -50,10 +50,24 @@
 
     -LiveDatabase additionally runs against a REAL PostgreSQL + PostGIS (for
     a disposable test machine - never production): creates scratch
-    databases only (delta_mig_test_*), migrates a real -FromArtifact schema
-    to a real -ToArtifact schema, injects a failure into the last step to
-    prove the whole chain rolls back, proves a backup restores, and drops
-    every scratch database afterwards.
+    databases only (<ScratchPrefix>_*, default delta_mig_test_*), migrates a
+    real -FromArtifact schema to a real -ToArtifact schema, injects a
+    failure into the last step to prove the whole chain rolls back, proves
+    a backup restores, and drops every scratch database afterwards. Every
+    migration attempt is preceded by a verified Backup-DeltaDatabase.
+
+    When -ToArtifact carries post-chain steps (DELTA 0.3.4 onward) it also
+    proves, live: the fresh schema records its ledger row and seeds no
+    administrator; the administrator create-or-update; the legacy
+    super-admin remediation refusing without input and with a wrong value
+    (each rolled back, database unchanged) and then succeeding on retry;
+    a database at the target with the ledger row missing (post-chain-only
+    migration, with and without required input); and re-run idempotence.
+    The CORRECT former default password is never taken from a file or the
+    command line: it is either entered by the operator at a masked prompt
+    (-PromptLegacySuperAdminPassword) or handed over as a SecureString by an
+    interactive caller (-LegacySuperAdminPassword). Without either, the
+    correct-value cases are reported as SKIP, not as passed.
 
     Exits 0 if every case passes, 1 otherwise - same contract as the other
     tools\test-delta-*.ps1 suites.
@@ -68,6 +82,13 @@
 .EXAMPLE
     .\tools\test-delta-database-migration.ps1 -LiveDatabase -PostgresBinDirectory 'C:\Program Files\PostgreSQL\17\bin' `
         -PostgresPassword (Read-Host -AsSecureString) -FromArtifact C:\a\0.2.3.zip -ToArtifact C:\a\0.3.3.zip
+
+.EXAMPLE
+    # DELTA 0.3.4 target, disposable delta_syn_* databases, the operator types
+    # the former default super-admin password at a masked prompt:
+    .\tools\test-delta-database-migration.ps1 -LiveDatabase -PostgresBinDirectory 'C:\Program Files\PostgreSQL\17\bin' `
+        -PostgresPassword (Read-Host -AsSecureString) -FromArtifact C:\a\0.3.3.zip -ToArtifact C:\a\0.3.4.zip `
+        -ScratchPrefix delta_syn -PromptLegacySuperAdminPassword
 #>
 
 [CmdletBinding()]
@@ -80,7 +101,10 @@ param(
     [string]$PostgresUser = 'postgres',
     [SecureString]$PostgresPassword,
     [string]$FromArtifact,
-    [string]$ToArtifact
+    [string]$ToArtifact,
+    [ValidatePattern('^[a-z_][a-z0-9_]{0,40}$')][string]$ScratchPrefix = 'delta_mig_test',
+    [switch]$PromptLegacySuperAdminPassword,
+    [SecureString]$LegacySuperAdminPassword
 )
 
 Set-StrictMode -Version Latest
@@ -96,6 +120,7 @@ $Script:RealPgCommand = ${function:Invoke-DeltaPgCommand}
 
 $Script:Passes   = 0
 $Script:Failures = 0
+$Script:Skips    = 0
 
 function Assert-True {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][bool]$Condition, [string]$Detail)
@@ -1411,6 +1436,19 @@ $initText = Get-Content -LiteralPath (Join-Path $Script:RepoRoot 'init_db.ps1') 
 $setupText = Get-Content -LiteralPath $setupPath -Raw
 Assert-True -Name 'P10. init_db.ps1 and the setup.ps1 reset flow both use the create-or-update, no UPDATE-only admin statement left' -Condition ($initText -match 'Get-DeltaAdminAccountUpsertSql' -and $setupText -match 'Get-DeltaAdminAccountUpsertSql' -and $initText -notmatch 'UPDATE public\.super_admin_users' -and $setupText -notmatch 'UPDATE public\.super_admin_users')
 Assert-True -Name 'P10. init_db.ps1 verifies the schema''s post-chain ledger rows after restore' -Condition ($initText -match 'Get-DeltaPostChainState' -and $initText -match 'SeedIncludes')
+$initPath = Join-Path $Script:RepoRoot 'init_db.ps1'
+. ([scriptblock]::Create((Import-FunctionFromScript -Path $initPath -FunctionName 'Read-DeltaAdministratorPasswordMethod')))
+$Script:ReadHostAnswers = New-Object System.Collections.Generic.Queue[string]
+function Read-Host { param([string]$Prompt, [switch]$AsSecureString) return $Script:ReadHostAnswers.Dequeue() }
+foreach ($case in @(@{ In = @(''); Out = 'Generate' }, @{ In = @('1'); Out = 'Generate' }, @{ In = @('2'); Out = 'Manual' }, @{ In = @('x', '2'); Out = 'Manual' })) {
+    $Script:ReadHostAnswers.Clear(); foreach ($a in $case.In) { $Script:ReadHostAnswers.Enqueue($a) }
+    Assert-Equal -Name "P10. fresh install password method: answers [$($case.In -join '|')] -> $($case.Out)" -Expected $case.Out -Actual (Read-DeltaAdministratorPasswordMethod)
+}
+Remove-Item function:\Read-Host
+$setAdminText = Import-FunctionFromScript -Path $initPath -FunctionName 'Set-DeltaAdministratorPassword'
+Assert-True -Name 'P10. fresh install offers the reset flow''s secure generator (New-DeltaRandomPassword -ByteLength 15 = 20 characters) as the default' -Condition ($setAdminText -match 'Read-DeltaAdministratorPasswordMethod' -and $setAdminText -match 'New-DeltaRandomPassword -ByteLength 15' -and (Import-FunctionFromScript -Path $initPath -FunctionName 'Read-DeltaAdministratorPasswordMethod') -match '1\. Generate a secure password \(recommended\)')
+Assert-True -Name 'P10. ... the generated password is shown once, only after the account was stored' -Condition ($setAdminText.IndexOf('Write-Host $generatedPlain') -gt $setAdminText.IndexOf("Administrator account configured successfully") -and $setAdminText.IndexOf("Administrator account configured successfully") -gt 0)
+Assert-Equal -Name 'P10. ... the generator yields exactly 20 characters' -Expected 20 -Actual (New-DeltaRandomPassword -ByteLength 15).Length
 $resetText = Import-FunctionFromScript -Path $setupPath -FunctionName 'Invoke-DeltaAdminPasswordReset'
 Assert-True -Name 'P10. reset flow offers to create a missing account (explicit yes, no Stop-Setup on "does not exist")' -Condition ($resetText -match 'Read-DeltaYesNoConfirmation' -and $resetText -match 'Create it now' -and $resetText -notmatch [regex]::Escape("Stop-Setup `"The administrator account '`$adminEmail' does not exist"))
 $upgradeText = Get-Content -LiteralPath $upgradePath -Raw
@@ -1495,76 +1533,265 @@ if ($LiveDatabase) {
     if (-not $PostgresBinDirectory -or -not $PostgresPassword -or -not $FromArtifact -or -not $ToArtifact) {
         throw '-LiveDatabase needs -PostgresBinDirectory, -PostgresPassword, -FromArtifact and -ToArtifact.'
     }
+    $skip = { param($name, $why) Microsoft.PowerShell.Utility\Write-Host "[SKIP] $name - $why" -ForegroundColor Yellow; $Script:Skips++ }
+    $info = { param($text) Microsoft.PowerShell.Utility\Write-Host "[INFO] $text" -ForegroundColor Cyan }
     $live = New-DeltaPgConnection -BinDirectory $PostgresBinDirectory -PostgresHost $PostgresHost -Port $PostgresPort -Username $PostgresUser -Password $PostgresPassword
     $fromDir = Expand-ArtifactForTest -Path $FromArtifact
     $toDir   = Expand-ArtifactForTest -Path $ToArtifact
     $fromC = Get-DeltaArtifactSchemaContract -RuntimeDirectory $fromDir
     $toC   = Get-DeltaArtifactSchemaContract -RuntimeDirectory $toDir
+    Assert-True -Name "L. -FromArtifact ($($fromC.PackageVersion)) contract is valid" -Condition $fromC.IsValid -Detail (($fromC.Errors) -join '; ')
+    Assert-True -Name "L. -ToArtifact ($($toC.PackageVersion)) contract is valid" -Condition $toC.IsValid -Detail (($toC.Errors) -join '; ')
     $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $dbMain = "delta_mig_test_$suffix"; $dbRestore = "delta_mig_test_${suffix}_restore"; $dbFresh = "delta_mig_test_${suffix}_fresh"
+    $dbMain    = "${ScratchPrefix}_$suffix"
+    $dbRestore = "${ScratchPrefix}_${suffix}_restore"
+    $dbFresh   = "${ScratchPrefix}_${suffix}_fresh"
+    $dbTarget  = "${ScratchPrefix}_${suffix}_target"
+    & $info "scratch databases: $dbMain, $dbRestore, $dbFresh, $dbTarget (all dropped at the end)"
     $createdb = Join-Path $PostgresBinDirectory 'createdb.exe'
     $dropdb   = Join-Path $PostgresBinDirectory 'dropdb.exe'
     $psql     = Join-Path $PostgresBinDirectory 'psql.exe'
     $base = @('-h', $PostgresHost, '-p', $PostgresPort, '-U', $PostgresUser)
     $q = { param($db, $sql) ((Invoke-DeltaPsqlQuery -Connection $live -DatabaseName $db -Sql $sql).Output -join "`n").Trim() }
     $schemaSignature = "SELECT md5(string_agg(table_name || '.' || column_name || ':' || data_type, ',' ORDER BY table_name, column_name)) FROM information_schema.columns WHERE table_schema = 'public';"
+    $adminSig   = "SELECT coalesce(md5(string_agg(email || ':' || password, ',' ORDER BY email)), 'none') FROM public.super_admin_users;"
+    $adminCount = 'SELECT count(*) FROM public.super_admin_users;'
+    $blankCount = "SELECT count(*) FROM public.super_admin_users WHERE password = '';"
+    $hasPost    = @($toC.PostChainSteps).Count -gt 0
+    $setting    = $Script:DeltaLegacySuperAdminPasswordSetting
+    $wrongValue = ConvertTo-SecureString -String 'delta-live-test-not-the-former-default' -AsPlainText -Force
+
+    # The CORRECT value: only from an interactive operator, never from a file
+    # or an argument string. Without it the correct-value cases are SKIPPED.
+    $correct = $null
+    if ($hasPost) {
+        if ($LegacySuperAdminPassword -and $LegacySuperAdminPassword.Length -gt 0) { $correct = $LegacySuperAdminPassword }
+        elseif ($PromptLegacySuperAdminPassword) {
+            Microsoft.PowerShell.Utility\Write-Host 'Enter the former default super-admin password from your authorized release records.'
+            Microsoft.PowerShell.Utility\Write-Host 'Masked; used only for this test run against scratch databases; never stored or displayed. Empty skips the correct-value cases.'
+            $v = Read-Host -Prompt 'Former default super-admin password' -AsSecureString
+            if ($v -and $v.Length -gt 0) { $correct = $v }
+        }
+    }
+
+    # Every migration attempt: a verified backup first, then the real
+    # Invoke-DeltaSchemaMigration (operator value via -SessionSettings only).
+    $migrate = {
+        param($db, $contract, $plan, $secure, $tag)
+        $bk = Backup-DeltaDatabase -Connection $live -DatabaseName $db -DestinationFile (Join-Path $Script:Sandbox "live-$db-$tag.dump")
+        Assert-True -Name "L. [$tag] verified backup taken before the migration attempt" -Condition $bk.Succeeded -Detail $bk.Error
+        if (-not $bk.Succeeded) { return $null }
+        $a = @{ Connection = $live; DatabaseName = $db; Contract = $contract; Plan = $plan }
+        if ($secure) { $a.SessionSettings = @{ $setting = $secure } }
+        return (Invoke-DeltaSchemaMigration @a)
+    }
+    $planFor = {
+        param($db, $contract)
+        $s = Get-DeltaDatabaseSchemaState -Connection $live -DatabaseName $db
+        $p = Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $contract
+        return (Resolve-DeltaSchemaMigrationPlan -Contract $contract -DatabaseExists $true -DatabaseInitialized $s.Initialized -CurrentVersion $s.Version -PendingPostChainSteps @($p.Pending))
+    }
+    $pending = { param($db) @((Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $toC).Pending).Count }
+    $needsInput = { param($db) @((Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $toC).RequiredSettings) -contains $setting }
+    # Runs a psql script with one extra variable in that child's environment
+    # only (the administrator password, a TEST-ONLY generated value).
+    $runWithAdminPassword = {
+        param($db, [string[]]$lines, [string]$plainPw)
+        $f = Join-Path $Script:Sandbox "live-admin-$([guid]::NewGuid().ToString('N')).sql"
+        Set-Content -LiteralPath $f -Encoding utf8 -Value $lines
+        $prevPg = $env:PGPASSWORD; $prevA = $env:DELTA_ADMIN_NEW_PASSWORD; $eap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $env:PGPASSWORD = ConvertTo-PlainText -SecureString $PostgresPassword
+            $env:DELTA_ADMIN_NEW_PASSWORD = $plainPw
+            $out = & $psql @base -d $db --no-psqlrc --set ON_ERROR_STOP=on --tuples-only --no-align --quiet -f $f 2>&1
+            $code = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $eap
+            if ($null -eq $prevPg) { Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue } else { $env:PGPASSWORD = $prevPg }
+            if ($null -eq $prevA) { Remove-Item Env:\DELTA_ADMIN_NEW_PASSWORD -ErrorAction SilentlyContinue } else { $env:DELTA_ADMIN_NEW_PASSWORD = $prevA }
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        }
+        return [pscustomobject]@{ ExitCode = $code; Output = @(Hide-DeltaSecretText -Lines @($out | ForEach-Object { "$_" } | Where-Object { $_.Trim() }) -Secrets @($plainPw)) }
+    }
+    $restoreSchema = {
+        param($db, $seedPath)
+        $r = Invoke-DeltaPgCommand -FilePath $psql -Password $PostgresPassword -Arguments ($base + @('-d', $db, '--set', 'ON_ERROR_STOP=on', '-q', '-f', $seedPath))
+        return $r
+    }
+
     try {
         foreach ($db in $dbMain, $dbFresh) {
             $r = Invoke-DeltaPgCommand -FilePath $createdb -Password $PostgresPassword -Arguments ($base + @($db))
             Assert-True -Name "L. created scratch database $db" -Condition ($r.ExitCode -eq 0) -Detail ($r.Output -join ' ')
         }
-        $r = Invoke-DeltaPgCommand -FilePath $psql -Password $PostgresPassword -Arguments ($base + @('-d', $dbMain, '--set', 'ON_ERROR_STOP=on', '-q', '-f', $fromC.SeedScriptPath))
-        Assert-True  -Name "L. $($fromC.PackageVersion) schema restored" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
-        Assert-Equal -Name "L. restored schema is at the $($fromC.PackageVersion) contract target" -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
+
+        # ---- L1. Upgrade: From schema -> To schema --------------------------
+        $r = & $restoreSchema $dbMain $fromC.SeedScriptPath
+        Assert-True  -Name "L1. $($fromC.PackageVersion) schema restored" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
+        Assert-Equal -Name "L1. restored schema is at the $($fromC.PackageVersion) contract target" -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
         $null = & $q $dbMain "CREATE TABLE zz_migration_marker (id int PRIMARY KEY, note text); INSERT INTO zz_migration_marker SELECT g, 'row ' || g FROM generate_series(1, 50) g;"
         $markerSql = "SELECT md5(string_agg(id || ':' || note, ',' ORDER BY id)) FROM zz_migration_marker;"
         $markerBefore = & $q $dbMain $markerSql
         $sigBefore = & $q $dbMain $schemaSignature
+        $adminBefore = & $q $dbMain $adminSig
+        & $info "$($fromC.PackageVersion) database: $(& $q $dbMain $adminCount) super-admin row(s), $(& $q $dbMain $blankCount) without password"
+        $unchanged = {
+            param($label, $res)
+            Assert-True  -Name "L1. [$label] rolled back: DatabaseChanged false, version still $($fromC.TargetSchemaVersion)" -Condition ($res -and -not $res.DatabaseChanged -and (& $q $dbMain 'SELECT version_no FROM dts_system_info;') -eq $fromC.TargetSchemaVersion)
+            Assert-Equal -Name "L1. [$label] schema signature identical to before" -Expected $sigBefore -Actual (& $q $dbMain $schemaSignature)
+            Assert-Equal -Name "L1. [$label] data intact" -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
+            Assert-Equal -Name "L1. [$label] super-admin rows untouched" -Expected $adminBefore -Actual (& $q $dbMain $adminSig)
+            if ($hasPost) { Assert-True -Name "L1. [$label] no ledger row recorded" -Condition ((& $pending $dbMain) -eq @($toC.PostChainSteps).Count) }
+        }
 
-        # failure injection in the LAST step: everything before it must roll back too
-        $broken = Join-Path $Script:Sandbox 'live-broken'
-        Copy-Item -LiteralPath $toDir -Destination $broken -Recurse
-        $lastStep = @($toC.Steps)[-1]
-        [System.IO.File]::AppendAllText((Join-Path $broken "dts_database\$($lastStep.File)"), "`nSELECT delta_injected_failure_does_not_exist();`n")
-        $brokenC = Get-DeltaArtifactSchemaContract -RuntimeDirectory $broken
-        $plan = Resolve-DeltaSchemaMigrationPlan -Contract $brokenC -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion $fromC.TargetSchemaVersion
-        Assert-Equal -Name "L. plan $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) is a Migrate" -Expected 'Migrate' -Actual $plan.Action
-        $res = Invoke-DeltaSchemaMigration -Connection $live -DatabaseName $dbMain -Contract $brokenC -Plan $plan
-        Assert-True  -Name 'L. injected failure in the last step: migration fails' -Condition (-not $res.Succeeded)
-        Assert-True  -Name 'L. ... and the WHOLE chain rolled back (version unchanged)' -Condition (-not $res.DatabaseChanged -and (& $q $dbMain 'SELECT version_no FROM dts_system_info;') -eq $fromC.TargetSchemaVersion)
-        Assert-Equal -Name 'L. ... schema signature identical to before (earlier steps undone)' -Expected $sigBefore -Actual (& $q $dbMain $schemaSignature)
-        Assert-Equal -Name 'L. ... data intact' -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
+        if (@($toC.Steps).Count -gt 0) {
+            $broken = Join-Path $Script:Sandbox 'live-broken'
+            Copy-Item -LiteralPath $toDir -Destination $broken -Recurse
+            $lastStep = @($toC.Steps)[-1]
+            [System.IO.File]::AppendAllText((Join-Path $broken "dts_database\$($lastStep.File)"), "`nSELECT delta_injected_failure_does_not_exist();`n")
+            $brokenC = Get-DeltaArtifactSchemaContract -RuntimeDirectory $broken
+            $plan = & $planFor $dbMain $brokenC
+            Assert-Equal -Name "L1. plan $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) is a Migrate" -Expected 'Migrate' -Actual $plan.Action
+            $res = & $migrate $dbMain $brokenC $plan $correct 'injected-failure'
+            Assert-True -Name 'L1. [injected failure in the last chain step] migration fails' -Condition ($res -and -not $res.Succeeded)
+            & $unchanged 'injected failure' $res
+        }
 
         $dump = Join-Path $Script:Sandbox "live-$dbMain.dump"
         $b = Backup-DeltaDatabase -Connection $live -DatabaseName $dbMain -DestinationFile $dump
-        Assert-True -Name 'L. verified backup of the pre-migration database' -Condition $b.Succeeded -Detail $b.Error
+        Assert-True -Name 'L1. verified backup of the pre-migration database (kept for the restore proof)' -Condition $b.Succeeded -Detail $b.Error
 
-        $plan = Resolve-DeltaSchemaMigrationPlan -Contract $toC -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion $fromC.TargetSchemaVersion
-        $res = Invoke-DeltaSchemaMigration -Connection $live -DatabaseName $dbMain -Contract $toC -Plan $plan
-        Assert-True  -Name "L. real migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds" -Condition $res.Succeeded -Detail ((@($res.Output) | Select-Object -Last 8) -join ' ')
-        Assert-Equal -Name 'L. ... lands on the target' -Expected $toC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
-        Assert-Equal -Name 'L. ... operator data preserved' -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
-        $again = Resolve-DeltaSchemaMigrationPlan -Contract $toC -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
-        Assert-Equal -Name 'L. ... a re-run finds it Current (idempotent)' -Expected 'Current' -Actual $again.Action
+        $plan = & $planFor $dbMain $toC
+        Assert-Equal -Name "L1. plan for the real migration is Migrate" -Expected 'Migrate' -Actual $plan.Action
+        $migrated = $false
+        if ($hasPost -and (& $needsInput $dbMain)) {
+            & $info 'the legacy super-admin remediation needs operator input for this database'
+            $res = & $migrate $dbMain $toC $plan $null 'no-input'
+            Assert-Equal -Name 'L1. [no input] refused as OperatorInputRequired' -Expected 'OperatorInputRequired' -Actual $(if ($res) { $res.FailureKind })
+            & $unchanged 'no input' $res
+            $res = & $migrate $dbMain $toC $plan $wrongValue 'wrong-input'
+            Assert-Equal -Name 'L1. [wrong input] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
+            & $unchanged 'wrong input' $res
+            if ($correct) {
+                $res = & $migrate $dbMain $toC $plan $correct 'correct-input'
+                Assert-True -Name "L1. [correct input, retry after two rollbacks] migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds" -Condition ($res -and $res.Succeeded) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+                $migrated = [bool]($res -and $res.Succeeded)
+                if ($migrated) { & $info "after the remediation: $(& $q $dbMain $blankCount) of $(& $q $dbMain $adminCount) super-admin row(s) without password login" }
+            }
+            else { & $skip 'L1. correct former default value: successful migration' 'no -PromptLegacySuperAdminPassword / -LegacySuperAdminPassword value given' }
+        }
+        else {
+            $res = & $migrate $dbMain $toC $plan $null 'migrate'
+            Assert-True -Name "L1. real migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds (no input needed)" -Condition ($res -and $res.Succeeded) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+            $migrated = [bool]($res -and $res.Succeeded)
+        }
+
+        if ($migrated) {
+            Assert-Equal -Name 'L1. ... lands on the target' -Expected $toC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
+            Assert-Equal -Name 'L1. ... operator data preserved' -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
+            if ($hasPost) { Assert-Equal -Name 'L1. ... every post-chain ledger row recorded' -Expected 0 -Actual (& $pending $dbMain) }
+            Assert-Equal -Name 'L1. ... a re-run plans Current (idempotent)' -Expected 'Current' -Actual (& $planFor $dbMain $toC).Action
+            if ($hasPost) {
+                # Already-applied idempotence of the step itself: run each
+                # post-chain file again, alone, with NO operator input. The
+                # ledger guard must return before the input check.
+                $adminMid = & $q $dbMain $adminSig
+                $bk = Backup-DeltaDatabase -Connection $live -DatabaseName $dbMain -DestinationFile (Join-Path $Script:Sandbox "live-$dbMain-rerun.dump")
+                Assert-True -Name 'L1. [re-run post-chain step] verified backup taken first' -Condition $bk.Succeeded -Detail $bk.Error
+                foreach ($p in @($toC.PostChainSteps)) {
+                    $r = Invoke-DeltaPgCommand -FilePath $psql -Password $PostgresPassword -Arguments ($base + @('-d', $dbMain, '--no-psqlrc', '--set', 'ON_ERROR_STOP=on', '--single-transaction', '-q', '-f', $p.Path))
+                    Assert-True -Name "L1. [re-run] $($p.File) again, without input: no-op success" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 4) -join ' ')
+                }
+                Assert-Equal -Name 'L1. [re-run] super-admin rows unchanged' -Expected $adminMid -Actual (& $q $dbMain $adminSig)
+                Assert-Equal -Name 'L1. [re-run] ledger still holds exactly one row per step' -Expected "$(@($toC.PostChainSteps).Count)" -Actual (& $q $dbMain 'SELECT count(*) FROM delta_migrations.applied;')
+            }
+        }
+        else { & $skip 'L1. post-migration checks (target, data, ledger, Current, re-run)' 'the migration was not run to completion' }
 
         $pgRestore = Join-Path $PostgresBinDirectory 'pg_restore.exe'
         $r = Invoke-DeltaPgCommand -FilePath $createdb -Password $PostgresPassword -Arguments ($base + @($dbRestore))
         $r = Invoke-DeltaPgCommand -FilePath $pgRestore -Password $PostgresPassword -Arguments ($base + @('-d', $dbRestore, '--exit-on-error', $dump))
-        Assert-True  -Name 'L. the backup restores' -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
-        Assert-Equal -Name 'L. ... to the pre-migration schema' -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbRestore 'SELECT version_no FROM dts_system_info;')
-        Assert-Equal -Name 'L. ... with the data' -Expected $markerBefore -Actual (& $q $dbRestore $markerSql)
+        Assert-True  -Name 'L1. the pre-migration backup restores' -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
+        Assert-Equal -Name 'L1. ... to the pre-migration schema' -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbRestore 'SELECT version_no FROM dts_system_info;')
+        Assert-Equal -Name 'L1. ... with the data' -Expected $markerBefore -Actual (& $q $dbRestore $markerSql)
 
-        $r = Invoke-DeltaPgCommand -FilePath $psql -Password $PostgresPassword -Arguments ($base + @('-d', $dbFresh, '--set', 'ON_ERROR_STOP=on', '-q', '-f', $toC.SeedScriptPath))
-        Assert-True  -Name "L. fresh $($toC.PackageVersion) schema restores" -Condition ($r.ExitCode -eq 0)
+        # ---- L2. Fresh To schema + administrator create-or-update ------------
+        $r = & $restoreSchema $dbFresh $toC.SeedScriptPath
+        Assert-True  -Name "L2. fresh $($toC.PackageVersion) schema restores in place (ON_ERROR_STOP, \ir resolved)" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
         $fs = Get-DeltaDatabaseSchemaState -Connection $live -DatabaseName $dbFresh
-        Assert-Equal -Name 'L. fresh database is at the contract target' -Expected $toC.TargetSchemaVersion -Actual $fs.Version
-        $fp = Resolve-DeltaSchemaMigrationPlan -Contract $toC -DatabaseExists $true -DatabaseInitialized $fs.Initialized -CurrentVersion $fs.Version
-        Assert-Equal -Name 'L. fresh database: migration check says Current' -Expected 'Current' -Actual $fp.Action
+        Assert-Equal -Name 'L2. fresh database is at the contract target' -Expected $toC.TargetSchemaVersion -Actual $fs.Version
+        if ($hasPost) {
+            Assert-Equal -Name 'L2. fresh database recorded every post-chain step the schema includes' -Expected 0 -Actual (& $pending $dbFresh)
+            & $info "fresh $($toC.PackageVersion) schema seeds $(& $q $dbFresh $adminCount) super-admin row(s)"
+        }
+        Assert-Equal -Name 'L2. fresh database: migration check says Current' -Expected 'Current' -Actual (& $planFor $dbFresh $toC).Action
+        $testPw = New-DeltaRandomPassword -ByteLength 15   # TEST-ONLY, scratch database, never printed
+        foreach ($round in 1, 2) {
+            $r = & $runWithAdminPassword $dbFresh (Get-DeltaAdminAccountUpsertSql -Email 'admin@admin.com') $testPw
+            Assert-True -Name "L2. admin create-or-update (run $round) returns exactly admin@admin.com" -Condition ($r.ExitCode -eq 0 -and @($r.Output).Count -eq 1 -and $r.Output[0].Trim() -eq 'admin@admin.com') -Detail ($r.Output -join ' ')
+        }
+        Assert-Equal -Name 'L2. ... exactly one admin@admin.com row after two runs (ON CONFLICT path)' -Expected '1' -Actual (& $q $dbFresh "SELECT count(*) FROM public.super_admin_users WHERE email = 'admin@admin.com';")
+        $r = & $runWithAdminPassword $dbFresh @('\getenv password DELTA_ADMIN_NEW_PASSWORD', "SELECT (password = crypt(:'password', password)) FROM public.super_admin_users WHERE email = 'admin@admin.com';") $testPw
+        Assert-True -Name 'L2. ... the stored bcrypt hash verifies against the password that was set' -Condition ($r.ExitCode -eq 0 -and ($r.Output -join '').Trim() -eq 't') -Detail ($r.Output -join ' ')
+        Assert-True -Name 'L2. ... stored as bcrypt ($2a$10$...), never as plain text' -Condition ((& $q $dbFresh "SELECT password ~ '^\`$2[aby]\`$10\`$' FROM public.super_admin_users WHERE email = 'admin@admin.com';") -eq 't')
+        $testPw = $null
+
+        # ---- L3. Database at the target with the ledger row missing ---------
+        if ($hasPost) {
+            $r = Invoke-DeltaPgCommand -FilePath $createdb -Password $PostgresPassword -Arguments ($base + @($dbTarget))
+            Assert-True -Name "L3. created scratch database $dbTarget" -Condition ($r.ExitCode -eq 0) -Detail ($r.Output -join ' ')
+            $r = & $restoreSchema $dbTarget $toC.SeedScriptPath
+            Assert-True -Name "L3. $($toC.PackageVersion) schema restored" -Condition ($r.ExitCode -eq 0)
+            $names = (@($toC.PostChainSteps) | ForEach-Object { "'$($_.LedgerName)'" }) -join ', '
+            $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($names);"
+            # a password account whose password nobody knows (random, test-only)
+            $null = & $q $dbTarget "INSERT INTO public.super_admin_users (first_name, last_name, email, password) VALUES ('live', 'test', 'delta-live-test@example.invalid', crypt(gen_random_uuid()::text, gen_salt('bf', 10)));"
+            $tAdmin = & $q $dbTarget $adminSig
+            $tSig = & $q $dbTarget $schemaSignature
+            $plan = & $planFor $dbTarget $toC
+            Assert-True -Name 'L3. at the target with the ledger row missing: post-chain-only Migrate' -Condition ($plan.Action -eq 'Migrate' -and $plan.PostChainOnly -and @($plan.Steps).Count -eq 0)
+            Assert-True -Name 'L3. ... operator input detected as required (a password account exists)' -Condition (& $needsInput $dbTarget)
+            $t3 = {
+                param($label, $res)
+                Assert-True  -Name "L3. [$label] rolled back: DatabaseChanged false, ledger row still missing" -Condition ($res -and -not $res.DatabaseChanged -and (& $pending $dbTarget) -eq @($toC.PostChainSteps).Count)
+                Assert-Equal -Name "L3. [$label] super-admin rows untouched" -Expected $tAdmin -Actual (& $q $dbTarget $adminSig)
+                Assert-Equal -Name "L3. [$label] version unchanged" -Expected $toC.TargetSchemaVersion -Actual (& $q $dbTarget 'SELECT version_no FROM dts_system_info;')
+            }
+            $res = & $migrate $dbTarget $toC $plan $null 'target-no-input'
+            Assert-Equal -Name 'L3. [no input] refused as OperatorInputRequired' -Expected 'OperatorInputRequired' -Actual $(if ($res) { $res.FailureKind })
+            & $t3 'no input' $res
+            $res = & $migrate $dbTarget $toC $plan $wrongValue 'target-wrong-input'
+            Assert-Equal -Name 'L3. [wrong input] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
+            & $t3 'wrong input' $res
+            if ($correct) {
+                $res = & $migrate $dbTarget $toC $plan $correct 'target-correct-input'
+                Assert-True  -Name 'L3. [correct input] post-chain-only migration succeeds, recorded as a database change' -Condition ($res -and $res.Succeeded -and $res.DatabaseChanged) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+                Assert-Equal -Name 'L3. ... a rotated (non-default) password is NOT disabled' -Expected $tAdmin -Actual (& $q $dbTarget $adminSig)
+                Assert-Equal -Name 'L3. ... ledger row recorded' -Expected 0 -Actual (& $pending $dbTarget)
+                $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($names);"
+            }
+            else { & $skip 'L3. correct former default value at the target' 'no -PromptLegacySuperAdminPassword / -LegacySuperAdminPassword value given' }
+
+            # no password account at all: applied without any input
+            $null = & $q $dbTarget "DELETE FROM public.super_admin_users WHERE email = 'delta-live-test@example.invalid';"
+            Assert-True -Name 'L3. without password accounts no operator input is needed' -Condition (-not (& $needsInput $dbTarget))
+            $plan = & $planFor $dbTarget $toC
+            $res = & $migrate $dbTarget $toC $plan $null 'target-no-accounts'
+            Assert-True  -Name 'L3. [no accounts] post-chain-only migration succeeds without input, recorded as a database change' -Condition ($res -and $res.Succeeded -and $res.DatabaseChanged) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+            Assert-Equal -Name 'L3. ... schema signature unchanged (data-only step)' -Expected $tSig -Actual (& $q $dbTarget $schemaSignature)
+            Assert-Equal -Name 'L3. ... then Current' -Expected 'Current' -Actual (& $planFor $dbTarget $toC).Action
+        }
+        else { & $skip 'L3. database at the target with a pending post-chain step' "-ToArtifact $($toC.PackageVersion) has no post-chain steps" }
     }
     finally {
-        foreach ($db in $dbMain, $dbRestore, $dbFresh) {
+        foreach ($db in $dbMain, $dbRestore, $dbFresh, $dbTarget) {
             $null = Invoke-DeltaPgCommand -FilePath $dropdb -Password $PostgresPassword -Arguments ($base + @('--if-exists', $db))
         }
+        $left = ((Invoke-DeltaPsqlQuery -Connection $live -DatabaseName 'postgres' -Sql "SELECT count(*) FROM pg_database WHERE left(datname, $($ScratchPrefix.Length + 1)) = '${ScratchPrefix}_';").Output -join '').Trim()
+        Assert-Equal -Name "L. every ${ScratchPrefix}_* scratch database was dropped" -Expected '0' -Actual $left
+        $correct = $null
     }
 }
 
@@ -1577,6 +1804,6 @@ finally {
 }
 
 Microsoft.PowerShell.Utility\Write-Host ''
-Microsoft.PowerShell.Utility\Write-Host "Passed: $($Script:Passes)  Failed: $($Script:Failures)"
+Microsoft.PowerShell.Utility\Write-Host "Passed: $($Script:Passes)  Failed: $($Script:Failures)$(if ($Script:Skips) { "  Skipped: $($Script:Skips)" })"
 if ($Script:Failures -gt 0) { exit 1 }
 exit 0
