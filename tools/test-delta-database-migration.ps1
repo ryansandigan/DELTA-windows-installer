@@ -56,18 +56,21 @@
     a backup restores, and drops every scratch database afterwards. Every
     migration attempt is preceded by a verified Backup-DeltaDatabase.
 
-    When -ToArtifact carries post-chain steps (DELTA 0.3.4 onward) it also
-    proves, live: the fresh schema records its ledger row and seeds no
-    administrator; the administrator create-or-update; the legacy
-    super-admin remediation refusing without input and with a wrong value
-    (each rolled back, database unchanged) and then succeeding on retry;
-    a database at the target with the ledger row missing (post-chain-only
-    migration, with and without required input); and re-run idempotence.
-    The CORRECT former default password is never taken from a file or the
-    command line: it is either entered by the operator at a masked prompt
+    When -ToArtifact carries post-chain steps (official DELTA 0.3.4) it also
+    proves, live: the unattended upgrade (no input) succeeds, the optional
+    legacy sweep skips without a ledger row, the mandatory published-seed
+    remediation disables accounts still on a published seed and preserves
+    rotated passwords; an INCORRECT supplied value (a fixed test fixture,
+    never a guess) still rolls the whole run back; Current with only the
+    optional marker absent stays Current; a database at the target with
+    the mandatory row missing (post-chain-only migration); the fresh schema
+    records its rows and seeds no administrator; the administrator
+    create-or-update; and re-run idempotence. The CORRECT former default
+    password is never taken from a file or the command line: it is either
+    entered by the operator at a masked prompt
     (-PromptLegacySuperAdminPassword) or handed over as a SecureString by an
     interactive caller (-LegacySuperAdminPassword). Without either, the
-    correct-value cases are reported as SKIP, not as passed.
+    correct-value case is reported as SKIP (Not tested), not as passed.
 
     Exits 0 if every case passes, 1 otherwise - same contract as the other
     tools\test-delta-*.ps1 suites.
@@ -264,11 +267,17 @@ function New-ArtifactFixture {
 
 function Get-RemediationSql {
     <#
-      A ledger-guarded post-chain step shaped like DELTA 0.3.4's
-      20261209120000_disable_legacy_super_admin_password.sql (no real
-      verifier: this is a static fixture, never executed).
+      A ledger-guarded post-chain step shaped like official DELTA 0.3.4's
+      OPTIONAL 20261209120000_disable_legacy_super_admin_password.sql:
+      without the former default it raises a NOTICE and returns WITHOUT
+      recording itself (no real verifier: a static fixture, never
+      executed). -RequireInput gives the pre-release form that refused
+      instead (still classified optional - it reads operator input - and
+      therefore fails closed under the installer).
     #>
-    param([string]$Ledger = 'disable_legacy_super_admin_password', [string]$Setting = 'delta.legacy_super_admin_password', [string]$Extra = '')
+    param([string]$Ledger = 'disable_legacy_super_admin_password', [string]$Setting = 'delta.legacy_super_admin_password', [string]$Extra = '', [switch]$RequireInput)
+    $missing = if ($RequireInput) { "RAISE EXCEPTION 'Legacy super-admin password check requires operator input; see the installation guide.';" }
+               else { "RAISE NOTICE 'Optional super-admin password sweep skipped: no former default supplied.';`n            RETURN;" }
     return @"
 CREATE SCHEMA IF NOT EXISTS delta_migrations;
 --> statement-breakpoint
@@ -287,7 +296,7 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM public.super_admin_users WHERE password <> '') THEN
         IF COALESCE(legacy_password, '') = '' THEN
-            RAISE EXCEPTION 'Legacy super-admin password check requires operator input; see the installation guide.';
+            $missing
         END IF;
         UPDATE public.super_admin_users SET password = '' WHERE password ~ '^\`$2[aby]\`$';
     END IF;
@@ -298,8 +307,42 @@ END
 "@
 }
 
-$Script:RemediationFile = '20261209120000_disable_legacy_super_admin_password.sql'
-$Script:LegacySetting   = 'delta.legacy_super_admin_password'
+function Get-SeedRemediationSql {
+    <#
+      Shaped like official DELTA 0.3.4's MANDATORY
+      20261216030000_disable_published_super_admin_seeds.sql: no operator
+      input, disables exact published seed strings, records itself.
+    #>
+    param([string]$Ledger = 'disable_published_super_admin_seeds')
+    return @"
+CREATE SCHEMA IF NOT EXISTS delta_migrations;
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS delta_migrations.applied (
+    name text PRIMARY KEY
+);
+--> statement-breakpoint
+DO `$migration`$
+BEGIN
+    LOCK TABLE delta_migrations.applied IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS (
+        SELECT 1 FROM delta_migrations.applied WHERE name = '$Ledger'
+    ) THEN
+        RETURN;
+    END IF;
+    UPDATE public.super_admin_users
+    SET password = ''
+    WHERE encode(sha256(convert_to(password, 'UTF8')), 'hex') IN ('00');
+    INSERT INTO delta_migrations.applied (name) VALUES ('$Ledger');
+END
+`$migration`$;
+"@
+}
+
+$Script:RemediationFile     = '20261209120000_disable_legacy_super_admin_password.sql'
+$Script:SeedRemediationFile = '20261216030000_disable_published_super_admin_seeds.sql'
+$Script:LegacySetting       = 'delta.legacy_super_admin_password'
+$Script:SweepLedger         = 'disable_legacy_super_admin_password'
+$Script:SeedLedger          = 'disable_published_super_admin_seeds'
 
 $Script:OfficialChain = @(
     @{ From = '0.1.1'; To = '0.1.3'; File = 'upgrade_from_0.1.2_to_0.1.3.sql' }
@@ -382,12 +425,29 @@ foreach ($dir in $artifactDirs) {
         Assert-True -Name "$label post-chain step $($p.File) is ledger-guarded ($($p.LedgerName))" -Condition ([bool]$p.LedgerName -and (Test-Path -LiteralPath $p.Path))
         Assert-True -Name "$label dts_db_schema.sql includes post-chain step $($p.File) (fresh databases record it)" -Condition (@($c.SeedIncludes) -contains $p.File)
     }
-    if (@($c.PostChainSteps).Count -gt 0) {
-        $pend = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion $c.TargetSchemaVersion -PendingPostChainSteps @($c.PostChainSteps)
-        Assert-True -Name "$label at target with post-chain steps not recorded -> post-chain-only Migrate" -Condition ($pend.Action -eq 'Migrate' -and $pend.PostChainOnly -and @($pend.Steps).Count -eq 0)
+    if (@(Get-DeltaMandatoryPostChainSteps -Contract $c).Count -gt 0) {
+        $pend = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion $c.TargetSchemaVersion -PendingPostChainSteps @(Get-DeltaMandatoryPostChainSteps -Contract $c)
+        Assert-True -Name "$label at target with mandatory post-chain steps not recorded -> post-chain-only Migrate" -Condition ($pend.Action -eq 'Migrate' -and $pend.PostChainOnly -and @($pend.Steps).Count -eq 0)
+    }
+    if (@(Get-DeltaOptionalPostChainSteps -Contract $c).Count -gt 0) {
+        $optPend = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion $c.TargetSchemaVersion -PendingPostChainSteps @(Get-DeltaOptionalPostChainSteps -Contract $c)
+        Assert-Equal -Name "$label at target with only optional post-chain steps unrecorded -> Current" -Expected 'Current' -Actual $optPend.Action
     }
     if ($c.PackageVersion -eq '0.3.4') {
-        Assert-Equal -Name 'A. 0.3.4 artifact: post-chain step is the legacy super-admin remediation' -Expected "$($Script:RemediationFile)|disable_legacy_super_admin_password|$($Script:LegacySetting)" -Actual ((@($c.PostChainSteps) | ForEach-Object { "$($_.File)|$($_.LedgerName)|$(@($_.Settings) -join ',')" }) -join ';')
+        $shape = ((@($c.PostChainSteps) | ForEach-Object { "$($_.File)|$($_.LedgerName)|$(@($_.Settings) -join ',')|$(if ($_.Optional) { 'optional' } else { 'mandatory' })" }) -join ';')
+        if (@($c.PostChainSteps).Count -eq 1) {
+            # the December 15 synthetic build (pre-release semantics)
+            Assert-Equal -Name 'A. synthetic 0.3.4 artifact: one post-chain step, the legacy sweep (optional: reads operator input)' -Expected "$($Script:RemediationFile)|$($Script:SweepLedger)|$($Script:LegacySetting)|optional" -Actual $shape
+        }
+        else {
+            Assert-Equal -Name 'A. official 0.3.4 artifact: optional legacy sweep, then the MANDATORY published-seed remediation' -Expected "$($Script:RemediationFile)|$($Script:SweepLedger)|$($Script:LegacySetting)|optional;$($Script:SeedRemediationFile)|$($Script:SeedLedger)||mandatory" -Actual $shape
+            $seedOnly = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @(Get-DeltaMandatoryPostChainSteps -Contract $c)
+            Assert-True -Name 'A. official 0.3.4 artifact: at 0.3.4 with the seed remediation missing -> post-chain-only Migrate' -Condition ($seedOnly.Action -eq 'Migrate' -and $seedOnly.PostChainOnly -and ((@($seedOnly.PostChainSteps) | ForEach-Object { $_.LedgerName }) -join ',') -eq $Script:SeedLedger)
+            $optOnly = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @(Get-DeltaOptionalPostChainSteps -Contract $c)
+            Assert-Equal -Name 'A. official 0.3.4 artifact: at 0.3.4 with ONLY the optional sweep marker absent -> Current (no backup, no re-run)' -Expected 'Current' -Actual $optOnly.Action
+            $t034 = Get-Content -LiteralPath (Join-Path $c.DatabaseDirectory $Script:RemediationFile) -Raw
+            Assert-True -Name 'A. official 0.3.4 artifact: the sweep skips (NOTICE + RETURN, no ledger row) without the former default' -Condition ($t034 -match "RAISE NOTICE 'Optional super-admin password sweep skipped" -and $t034 -notmatch 'requires operator input')
+        }
         $p033 = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.3'
         Assert-Equal -Name 'A. 0.3.4 artifact: 0.3.3 -> 0.3.4 path' -Expected 'upgrade_from_0.3.3_to_0.3.4.sql' -Actual ((@($p033.Steps) | ForEach-Object { $_.File }) -join ',')
         $p031 = Resolve-DeltaSchemaMigrationPlan -Contract $c -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.1'
@@ -547,9 +607,11 @@ function Reset-FakeDb {
         Reachable = $true; Exists = $Exists; Initialized = $Initialized; Version = $Version; Rows = $Rows
         SizeBytes = 10MB; Migration = 'Success'; Target = '0.3.3'
         DumpFails = $false; DumpEmpty = $false; ListFails = $false; ListIncomplete = $false
-        # post-chain (DELTA 0.3.4 legacy super-admin remediation) simulation
+        # post-chain simulation (official DELTA 0.3.4): the optional legacy
+        # sweep, then the mandatory published-seed remediation
         PostChain = $false; LedgerExists = $false; Ledger = @(); LedgerSkip = $false
         SuperAdminTable = $true; SuperAdminPasswords = $false; DisabledAccounts = @()
+        PublishedSeed = $false; SweepRequiresInput = $false
         LegacyValue = $Script:FakeLegacyValue
     }
     $Script:PgCalls.Clear()
@@ -587,18 +649,32 @@ function Invoke-DeltaPgCommand {
                 if ($files.Count -ge 2 -and (Test-Path -LiteralPath $files[-1])) { $Script:VerifyScriptText = Get-Content -LiteralPath $files[-1] -Raw }
                 switch ($db.Migration) {
                     'Success'      {
-                        # The remediation, as DELTA 0.3.4 writes it: ledger first,
-                        # then refuse without / with a wrong value BEFORE any change.
-                        if ($db.PostChain -and @($db.Ledger) -notcontains 'disable_legacy_super_admin_password') {
+                        # The two post-chain steps as official DELTA 0.3.4 writes
+                        # them, in chain order, inside one transaction: anything
+                        # refused returns BEFORE any change is kept.
+                        $out = @('Upgrading...')
+                        $newLedger = @($db.Ledger); $newDisabled = @($db.DisabledAccounts)
+                        if ($db.PostChain -and @($db.Ledger) -notcontains $Script:SweepLedger) {
+                            $recordSweep = $true
                             if ($db.SuperAdminPasswords) {
                                 $given = if ($SessionSettings -and $SessionSettings.ContainsKey($Script:LegacySetting)) { ConvertTo-PlainText -SecureString $SessionSettings[$Script:LegacySetting] } else { '' }
-                                if (-not $given) { return [pscustomobject]@{ ExitCode = 3; Output = @("psql:$($Script:RemediationFile):22: ERROR:  Legacy super-admin password check requires operator input; see the installation guide.") } }
-                                if ($given -cne $db.LegacyValue) { return [pscustomobject]@{ ExitCode = 3; Output = @("psql:$($Script:RemediationFile):26: ERROR:  Incorrect former default super-admin password; verify the value and retry the upgrade.") } }
-                                $db.DisabledAccounts = @('admin@admin.com')
+                                if (-not $given) {
+                                    if ($db.SweepRequiresInput) { return [pscustomobject]@{ ExitCode = 3; Output = @("psql:$($Script:RemediationFile):22: ERROR:  Legacy super-admin password check requires operator input; see the installation guide.") } }
+                                    $out += "psql:$($Script:RemediationFile):30: NOTICE:  Optional super-admin password sweep skipped: no former default supplied."
+                                    $recordSweep = $false
+                                }
+                                elseif ($given -cne $db.LegacyValue) { return [pscustomobject]@{ ExitCode = 3; Output = @("psql:$($Script:RemediationFile):34: ERROR:  Incorrect former default super-admin password; verify the value and retry the upgrade.") } }
+                                else { $newDisabled = @($newDisabled + 'admin@admin.com' | Select-Object -Unique) }
                             }
-                            if (-not $db.LedgerSkip) { $db.LedgerExists = $true; $db.Ledger = @($db.Ledger) + 'disable_legacy_super_admin_password' }
+                            if ($recordSweep) { $newLedger += $Script:SweepLedger }
                         }
-                        $db.Version = $db.Target; return (& $ok @('Upgrading...'))
+                        if ($db.PostChain -and @($db.Ledger) -notcontains $Script:SeedLedger) {
+                            if ($db.PublishedSeed) { $newDisabled = @($newDisabled + 'admin@admin.com' | Select-Object -Unique) }
+                            if (-not $db.LedgerSkip) { $newLedger += $Script:SeedLedger }
+                        }
+                        if (@($newLedger).Count -gt @($db.Ledger).Count) { $db.LedgerExists = $true }
+                        $db.Ledger = @($newLedger); $db.DisabledAccounts = @($newDisabled)
+                        $db.Version = $db.Target; return (& $ok $out)
                     }
                     'SqlError'     { return [pscustomobject]@{ ExitCode = 3; Output = @('psql:upgrade_from_0.3.0_to_0.3.1.sql:12: ERROR:  relation "x" does not exist') } }
                     'WrongLanding' { return [pscustomobject]@{ ExitCode = 3; Output = @('ERROR:  DELTA migration verification failed: expected exactly one dts_system_info row at 0.3.3, found 1 row(s), version 0.3.1') } }
@@ -1093,6 +1169,7 @@ Assert-True -Name 'G9. DELTA stopped for the update: says so and how to start it
 $st = New-DeltaDeploymentState; $st.ArtifactStaged = $true; $st.FilesReplaced = $true; $st.RuntimeBackup = $bk9; $st.DatabaseMutationStarted = $true; $st.DatabaseVersionBefore = '0.2.3'; $st.DatabaseName = 'delta_db'; $st.AppStopped = $true
 $text = & $guide $st
 Assert-True -Name 'G9. migration rolled back: says the database is verified unchanged' -Condition ($text -match 'ROLLED BACK' -and $text -match 'unchanged at schema 0\.2\.3')
+Assert-True -Name 'G9. migration rolled back: says no super-admin remediation was applied (accounts exactly as before)' -Condition ($text -match 'none of them was applied')
 Assert-True -Name 'G9. migration rolled back: restoring the files alone is offered as safe' -Condition ($text -match 'safe - the database is unchanged' -and $text -match 'robocopy')
 
 $st = New-DeltaDeploymentState; $st.ArtifactStaged = $true; $st.FilesReplaced = $true; $st.RuntimeBackup = $bk9; $st.DatabaseMutationStarted = $true
@@ -1103,6 +1180,12 @@ Assert-True -Name 'G9. migrated, activation failed: explicitly NOT the files on 
 Assert-True -Name 'G9. migrated, activation failed: fix-forward first, full rollback = database AND files' -Condition ($text -match 'fix forward' -and $text -match 'database AND files together' -and $text -match 'pg_restore\.exe' -and $text -match 'robocopy')
 Assert-True -Name 'G9. printed file restore leaves uploads\, logs\ and service\ in place' -Condition ($text -match '/XD "[^"]*uploads" "[^"]*logs" "[^"]*service"')
 Assert-True -Name 'G9. full rollback order: stop, database, files, launch mode, start' -Condition ($text.IndexOf('Stop-Service') -lt $text.IndexOf('pg_restore') -and $text.IndexOf('pg_restore') -lt $text.IndexOf('robocopy') -and $text.IndexOf('robocopy') -lt $text.IndexOf('sc.exe delete') -and $text.IndexOf('sc.exe delete') -lt $text.LastIndexOf('start.bat'))
+Assert-True -Name 'G9. no post-chain row committed: no security note' -Condition ($text -notmatch 'SECURITY NOTE')
+$st.PostChainApplied = @('disable_published_super_admin_seeds')
+$text = & $guide $st
+Assert-True -Name 'G9. the run committed the seed remediation: Option B warns a DB rollback re-enables disabled accounts and older versions do not refuse the former default' -Condition ($text -match 'SECURITY NOTE: this run also applied disable_published_super_admin_seeds' -and $text -match 'can log in again' -and $text -match 'may not refuse the former default' -and $text.IndexOf('SECURITY NOTE') -lt $text.IndexOf('pg_restore'))
+$legacyShape = [pscustomobject]@{ ArtifactStaged = $true; Activated = $false; DatabaseChanged = $true; DatabaseVersionBefore = '0.2.3'; DatabaseVersionAfter = '0.3.3'; DatabaseName = 'delta_db'; DatabaseBackup = $st.DatabaseBackup; FilesReplaced = $true; RuntimeBackup = $bk9; AppStopped = $false; AppWasRunning = $false; StoppedLaunchMode = $null; BackupDirectory = $null; DatabaseCreated = $false; DatabaseMutationStarted = $true; RuntimeRestored = $false; FreshMoveBackup = $null; ArtifactVersion = '0.3.3'; RestoredLaunchMode = $null; RuntimeRestoreError = $null; AppRestart = $null; AppRestartReason = $null }
+Assert-True -Name 'G9. a state without PostChainApplied (StrictMode) still produces guidance' -Condition ((& $guide $legacyShape) -match 'Option B')
 
 $st = New-DeltaDeploymentState; $st.ArtifactStaged = $true; $st.Activated = $true; $st.ArtifactVersion = '0.3.3'; $st.DatabaseVersionAfter = '0.3.3'
 Assert-True -Name 'G9. failure after activation: reported as active, nothing rolled back' -Condition ((& $guide $st) -match 'already active and verified')
@@ -1298,19 +1381,21 @@ Assert-True -Name 'H. release build packages lib\ (so lib\DeltaDatabaseMigration
 # ---------------------------------------------------------------------------
 
 $chain034 = @($Script:OfficialChain) + @(@{ From = '0.3.3'; To = '0.3.4'; File = 'upgrade_from_0.3.3_to_0.3.4.sql' })
-$remediation = @{ File = $Script:RemediationFile }
+$remediation     = @{ File = $Script:RemediationFile }
+$seedRemediation = @{ File = $Script:SeedRemediationFile; Text = (Get-SeedRemediationSql) }
 
-# P1. Accepted
-$pcRoot = New-ArtifactFixture -Name pc-good -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation) -SeedIncludesPostChain
+# P1. Accepted - official 0.3.4 shape: optional sweep, then mandatory seed remediation
+$pcRoot = New-ArtifactFixture -Name pc-good -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation, $seedRemediation) -SeedIncludesPostChain
 $pc = Get-DeltaArtifactSchemaContract -RuntimeDirectory $pcRoot
-Assert-True  -Name 'P1. post-chain include after the last chain block is accepted' -Condition $pc.IsValid -Detail (($pc.Errors) -join '; ')
-Assert-Equal -Name 'P1. ... reported as a post-chain step (file, ledger name, operator setting)' -Expected "$($Script:RemediationFile)|disable_legacy_super_admin_password|$($Script:LegacySetting)" -Actual ((@($pc.PostChainSteps) | ForEach-Object { "$($_.File)|$($_.LedgerName)|$(@($_.Settings) -join ',')" }) -join ';')
-Assert-Equal -Name 'P1. ... not counted as a chain step (9 version blocks)' -Expected 9 -Actual @($pc.Steps).Count
-Assert-Equal -Name 'P1. ... the schema''s include of it is recorded' -Expected $Script:RemediationFile -Actual (@($pc.SeedIncludes) -join ',')
-$pcNoSeed = Get-DeltaArtifactSchemaContract -RuntimeDirectory (New-ArtifactFixture -Name pc-noseed -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation))
+Assert-True  -Name 'P1. post-chain includes after the last chain block are accepted' -Condition $pc.IsValid -Detail (($pc.Errors) -join '; ')
+Assert-Equal -Name 'P1. ... reported as post-chain steps (file, ledger name, operator setting, optional/mandatory)' -Expected "$($Script:RemediationFile)|$($Script:SweepLedger)|$($Script:LegacySetting)|True;$($Script:SeedRemediationFile)|$($Script:SeedLedger)||False" -Actual ((@($pc.PostChainSteps) | ForEach-Object { "$($_.File)|$($_.LedgerName)|$(@($_.Settings) -join ',')|$($_.Optional)" }) -join ';')
+Assert-Equal -Name 'P1. ... a step reading operator input is OPTIONAL, one reading none is MANDATORY' -Expected "$($Script:SeedLedger)/$($Script:SweepLedger)" -Actual "$((Get-DeltaMandatoryPostChainSteps -Contract $pc | ForEach-Object { $_.LedgerName }) -join ',')/$((Get-DeltaOptionalPostChainSteps -Contract $pc | ForEach-Object { $_.LedgerName }) -join ',')"
+Assert-Equal -Name 'P1. ... not counted as chain steps (9 version blocks)' -Expected 9 -Actual @($pc.Steps).Count
+Assert-Equal -Name 'P1. ... the schema''s includes of them are recorded' -Expected "$($Script:RemediationFile),$($Script:SeedRemediationFile)" -Actual (@($pc.SeedIncludes) -join ',')
+$pcNoSeed = Get-DeltaArtifactSchemaContract -RuntimeDirectory (New-ArtifactFixture -Name pc-noseed -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation, $seedRemediation))
 Assert-True  -Name 'P1. a post-chain step the fresh schema does not include is still valid' -Condition ($pcNoSeed.IsValid -and @($pcNoSeed.SeedIncludes).Count -eq 0)
 $pcPlain = Get-DeltaArtifactSchemaContract -RuntimeDirectory (New-ArtifactFixture -Name pc-nosettings -Seed '0.3.4' -Steps $chain034 -PostChain @(@{ File = 'zz_fix.sql'; Text = (Get-RemediationSql -Ledger 'zz_fix') -replace "current_setting\('delta\.legacy_super_admin_password', true\)", "NULL" }))
-Assert-True  -Name 'P1. a ledger-guarded step needing no operator input is valid' -Condition ($pcPlain.IsValid -and @(@($pcPlain.PostChainSteps)[0].Settings).Count -eq 0) -Detail (($pcPlain.Errors) -join '; ')
+Assert-True  -Name 'P1. a ledger-guarded step needing no operator input is valid and mandatory' -Condition ($pcPlain.IsValid -and @(@($pcPlain.PostChainSteps)[0].Settings).Count -eq 0 -and -not @($pcPlain.PostChainSteps)[0].Optional) -Detail (($pcPlain.Errors) -join '; ')
 
 # P2. Rejected
 $blocks = ''; foreach ($s in $chain034) { $blocks += Get-ChainBlock -From $s.From -File $s.File }
@@ -1360,7 +1445,7 @@ Assert-True -Name 'P2. a version SELECT never followed by its \if -> invalid' -C
 
 # P3. Fingerprint
 $fpA = $pc.Fingerprint
-$pcRoot2 = New-ArtifactFixture -Name pc-good2 -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation) -SeedIncludesPostChain
+$pcRoot2 = New-ArtifactFixture -Name pc-good2 -Seed '0.3.4' -Steps $chain034 -PostChain @($remediation, $seedRemediation) -SeedIncludesPostChain
 Assert-Equal -Name 'P3. identical artifacts have the same fingerprint' -Expected $fpA -Actual (Get-DeltaArtifactSchemaContract -RuntimeDirectory $pcRoot2).Fingerprint
 [System.IO.File]::AppendAllText((Join-Path $pcRoot2 "dts_database\$($Script:RemediationFile)"), "`n-- changed`n")
 $fpB = (Get-DeltaArtifactSchemaContract -RuntimeDirectory $pcRoot2).Fingerprint
@@ -1369,35 +1454,36 @@ $Script:DeltaArtifactContract = $pc
 $Script:DeltaRuntimeRoot = $pcRoot2
 Assert-Throws -Name 'P3. a deployed post-chain file differing from the verified one is refused before the database is touched' -Action { Assert-DeltaDeployedArtifactMatchesStaged } -MessagePattern 'does not match the verified staged artifact'
 
-# P4. Planner
-$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @($pc.PostChainSteps)
-Assert-True  -Name 'P4. at target + post-chain step pending -> Migrate, post-chain only, no chain steps' -Condition ($p.Action -eq 'Migrate' -and $p.PostChainOnly -and @($p.Steps).Count -eq 0 -and @($p.PostChainSteps).Count -eq 1)
-Assert-True  -Name 'P4. ... FromVersion = TargetVersion, message names the step' -Condition ($p.FromVersion -eq '0.3.4' -and $p.TargetVersion -eq '0.3.4' -and $p.Message -match [regex]::Escape($Script:RemediationFile))
+# P4. Planner (Pending as Get-DeltaPostChainState reports it: mandatory only)
+$mandatoryPc = @(Get-DeltaMandatoryPostChainSteps -Contract $pc)
+$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps $mandatoryPc
+Assert-True  -Name 'P4. at target + mandatory post-chain step pending -> Migrate, post-chain only, no chain steps' -Condition ($p.Action -eq 'Migrate' -and $p.PostChainOnly -and @($p.Steps).Count -eq 0 -and @($p.PostChainSteps).Count -eq 1)
+Assert-True  -Name 'P4. ... FromVersion = TargetVersion, message names the mandatory step' -Condition ($p.FromVersion -eq '0.3.4' -and $p.TargetVersion -eq '0.3.4' -and $p.Message -match [regex]::Escape($Script:SeedRemediationFile) -and $p.Message -notmatch [regex]::Escape($Script:RemediationFile))
 $p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @()
-Assert-Equal -Name 'P4. at target + every post-chain step recorded -> Current' -Expected 'Current' -Actual $p.Action
+Assert-Equal -Name 'P4. at target + every mandatory post-chain step recorded -> Current' -Expected 'Current' -Actual $p.Action
+$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @(Get-DeltaOptionalPostChainSteps -Contract $pc)
+Assert-Equal -Name 'P4. at target + ONLY the optional sweep unrecorded (even if a caller passes it) -> Current' -Expected 'Current' -Actual $p.Action
 $p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4'
 Assert-Equal -Name 'P4. caller that does not read the ledger -> Current (v1.0.14 decision unchanged)' -Expected 'Current' -Actual $p.Action
-$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.3' -PendingPostChainSteps @($pc.PostChainSteps)
-Assert-True  -Name 'P4. 0.3.3 + pending -> chain Migrate (not post-chain only) reporting the pending step' -Condition ($p.Action -eq 'Migrate' -and -not $p.PostChainOnly -and @($p.Steps).Count -eq 1 -and @($p.PostChainSteps).Count -eq 1)
-$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.4.0' -PendingPostChainSteps @($pc.PostChainSteps)
+$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.3' -PendingPostChainSteps $mandatoryPc
+Assert-True  -Name 'P4. 0.3.3 + pending -> chain Migrate (not post-chain only) reporting the pending mandatory step' -Condition ($p.Action -eq 'Migrate' -and -not $p.PostChainOnly -and @($p.Steps).Count -eq 1 -and @($p.PostChainSteps).Count -eq 1)
+$p = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.4.0' -PendingPostChainSteps $mandatoryPc
 Assert-Equal -Name 'P4. newer database stays Blocked whatever the ledger says' -Expected 'Newer' -Actual $p.Reason
 
 # P5. Get-DeltaPostChainState (fake database)
+$ledgerNamesOf = { param($steps) (@($steps) | ForEach-Object { $_.LedgerName }) -join ',' }
 Reset-FakeDb -Version '0.3.3'; $Script:FakeDb.PostChain = $true; $Script:FakeDb.SuperAdminPasswords = $true
 $st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $pc
-Assert-True -Name 'P5. no ledger table + password accounts: step pending, legacy password required' -Condition (-not $st.LedgerExists -and @($st.Pending).Count -eq 1 -and @($st.RequiredSettings) -contains $Script:LegacySetting -and -not $st.Error)
-Reset-FakeDb -Version '0.3.3'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @('other_step'); $Script:FakeDb.SuperAdminPasswords = $true
+Assert-True -Name 'P5. no ledger table: the mandatory step is pending, the optional one only reported' -Condition (-not $st.LedgerExists -and (& $ledgerNamesOf $st.Pending) -eq $Script:SeedLedger -and (& $ledgerNamesOf $st.OptionalUnrecorded) -eq $Script:SweepLedger -and -not $st.Error)
+Reset-FakeDb -Version '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $Script:FakeDb.SuperAdminPasswords = $true
 $st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $pc
-Assert-True -Name 'P5. ledger without the row + password accounts: pending, input required' -Condition (@($st.Pending).Count -eq 1 -and @($st.RequiredSettings).Count -eq 1)
-Reset-FakeDb -Version '0.3.4'; $Script:FakeDb.SuperAdminPasswords = $false
+Assert-True -Name 'P5. mandatory row recorded, optional sweep marker absent: NOTHING pending (not an incomplete upgrade)' -Condition (@($st.Pending).Count -eq 0 -and (& $ledgerNamesOf $st.OptionalUnrecorded) -eq $Script:SweepLedger)
+Reset-FakeDb -Version '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SweepLedger)
 $st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $pc
-Assert-True -Name 'P5. no password accounts: pending, but no operator input needed' -Condition (@($st.Pending).Count -eq 1 -and @($st.RequiredSettings).Count -eq 0)
-Reset-FakeDb -Version '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @('disable_legacy_super_admin_password'); $Script:FakeDb.SuperAdminPasswords = $true
+Assert-True -Name 'P5. optional row recorded, mandatory row missing: the mandatory step is pending' -Condition ((& $ledgerNamesOf $st.Pending) -eq $Script:SeedLedger -and @($st.OptionalUnrecorded).Count -eq 0)
+Reset-FakeDb -Version '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger, $Script:SweepLedger)
 $st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $pc
-Assert-True -Name 'P5. row recorded: nothing pending, no input needed, super_admin_users not even queried' -Condition (@($st.Pending).Count -eq 0 -and @($st.RequiredSettings).Count -eq 0 -and @($Script:PgCalls | Where-Object { ($_.Arguments -join ' ') -match 'super_admin_users' }).Count -eq 0)
-Reset-FakeDb -Version '0.3.3'; $Script:FakeDb.SuperAdminTable = $false
-$st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $pc
-Assert-True -Name 'P5. no super_admin_users table: no input needed' -Condition (@($st.RequiredSettings).Count -eq 0 -and -not $st.Error)
+Assert-True -Name 'P5. both recorded: nothing pending, nothing unrecorded, super_admin_users never queried' -Condition (@($st.Pending).Count -eq 0 -and @($st.OptionalUnrecorded).Count -eq 0 -and @($Script:PgCalls | Where-Object { ($_.Arguments -join ' ') -match 'super_admin_users' }).Count -eq 0)
 Reset-FakeDb -Version '0.3.3'
 $st = Get-DeltaPostChainState -Connection $conn -DatabaseName 'delta_db' -Contract $good
 Assert-True -Name 'P5. contract without post-chain steps: no query at all' -Condition ($Script:PgCalls.Count -eq 0 -and @($st.Pending).Count -eq 0)
@@ -1418,81 +1504,90 @@ Assert-Throws -Name 'P6. verification refuses a ledger name that is not plain' -
 $secretValue = $Script:FakeLegacyValue
 $right = @{ $Script:LegacySetting = (ConvertTo-SecureString -String $secretValue -AsPlainText -Force) }
 $wrong = @{ $Script:LegacySetting = (ConvertTo-SecureString -String 'not the value' -AsPlainText -Force) }
-$plan033 = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.3' -PendingPostChainSteps @($pc.PostChainSteps)
+$plan033 = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.3' -PendingPostChainSteps $mandatoryPc
 $newDb = { param($v) Reset-FakeDb -Version $v; $Script:FakeDb.Target = '0.3.4'; $Script:FakeDb.PostChain = $true; $Script:FakeDb.SuperAdminPasswords = $true }
 
-& $newDb '0.3.3'
+# Official 0.3.4, unattended (no input): the sweep skips, the seed remediation runs.
+& $newDb '0.3.3'; $Script:FakeDb.PublishedSeed = $true
 $r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033
-Assert-True -Name 'P7. no operator input: refused as OperatorInputRequired, rolled back, database unchanged' -Condition (-not $r.Succeeded -and $r.FailureKind -eq 'OperatorInputRequired' -and -not $r.DatabaseChanged -and $r.VersionAfter -eq '0.3.3' -and @($Script:FakeDb.Ledger).Count -eq 0)
+Assert-True -Name 'P7. no operator input (official 0.3.4): SUCCEEDS - 0.3.4, mandatory seed row recorded, optional sweep skipped' -Condition ($r.Succeeded -and $r.VersionAfter -eq '0.3.4' -and $r.DatabaseChanged -and @($r.PostChainPending).Count -eq 0 -and (@($r.OptionalSkipped) -join ',') -eq $Script:SweepLedger)
+Assert-True -Name 'P7. ... the sweep left NO ledger row; the published seed account is disabled' -Condition (@($Script:FakeDb.Ledger) -notcontains $Script:SweepLedger -and @($Script:FakeDb.Ledger) -contains $Script:SeedLedger -and @($Script:FakeDb.DisabledAccounts) -contains 'admin@admin.com')
+Assert-True -Name 'P7. ... the skip NOTICE is surfaced, not treated as an error' -Condition ((@($r.Notices) -join ' ') -match 'Optional super-admin password sweep skipped' -and -not $r.FailureKind)
+Assert-True -Name 'P7. ... the in-transaction verification requires ONLY the mandatory row' -Condition ($Script:VerifyScriptText -match "name IN \('$($Script:SeedLedger)'\)" -and $Script:VerifyScriptText -notmatch $Script:SweepLedger -and $Script:VerifyScriptText -match 'recorded <> 1')
+Assert-True -Name 'P7. ... and no call carried any session setting' -Condition (@($Script:PgCalls | Where-Object { @($_.SessionSettingNames).Count -gt 0 }).Count -eq 0)
+
+& $newDb '0.3.3'; $Script:FakeDb.PublishedSeed = $false
+$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033
+Assert-True -Name 'P7. rotated (non-seed) admin password: migrated, account NOT disabled' -Condition ($r.Succeeded -and @($Script:FakeDb.DisabledAccounts).Count -eq 0)
+
+& $newDb '0.3.3'; $Script:FakeDb.SuperAdminPasswords = $false
+$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033
+Assert-True -Name 'P7. no password accounts at all: both steps record themselves, nothing skipped' -Condition ($r.Succeeded -and @($r.OptionalSkipped).Count -eq 0 -and @($Script:FakeDb.Ledger) -contains $Script:SweepLedger -and @($Script:FakeDb.Ledger) -contains $Script:SeedLedger)
 
 & $newDb '0.3.3'
 $r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033 -SessionSettings $wrong
-Assert-True -Name 'P7. wrong operator input: refused as OperatorInputIncorrect, rolled back, database unchanged' -Condition (-not $r.Succeeded -and $r.FailureKind -eq 'OperatorInputIncorrect' -and -not $r.DatabaseChanged -and $r.VersionAfter -eq '0.3.3')
+Assert-True -Name 'P7. an INCORRECT supplied value still fails transactionally: OperatorInputIncorrect, rolled back, unchanged, no ledger row' -Condition (-not $r.Succeeded -and $r.FailureKind -eq 'OperatorInputIncorrect' -and -not $r.DatabaseChanged -and $r.VersionAfter -eq '0.3.3' -and @($Script:FakeDb.Ledger).Count -eq 0)
 
 & $newDb '0.3.3'
 $r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033 -SessionSettings $right
-Assert-True -Name 'P7. right operator input: migrated to 0.3.4 and the ledger row recorded' -Condition ($r.Succeeded -and $r.VersionAfter -eq '0.3.4' -and $r.DatabaseChanged -and @($r.PostChainPending).Count -eq 0)
+Assert-True -Name 'P7. a correct supplied value (test fixture only): migrated, both rows recorded' -Condition ($r.Succeeded -and @($r.OptionalSkipped).Count -eq 0 -and @($Script:FakeDb.Ledger) -contains $Script:SweepLedger)
 $withSettings = @($Script:PgCalls | Where-Object { @($_.SessionSettingNames).Count -gt 0 })
-Assert-True -Name 'P7. the operator value goes to exactly one call: the --single-transaction migration' -Condition ($withSettings.Count -eq 1 -and $withSettings[0].Arguments -contains '--single-transaction' -and @($withSettings[0].SessionSettingNames) -contains $Script:LegacySetting)
+Assert-True -Name 'P7. a supplied value goes to exactly one call: the --single-transaction migration' -Condition ($withSettings.Count -eq 1 -and $withSettings[0].Arguments -contains '--single-transaction' -and @($withSettings[0].SessionSettingNames) -contains $Script:LegacySetting)
 Assert-True -Name 'P7. ... and never into any argument list' -Condition (@($Script:PgCalls | Where-Object { ($_.Arguments -join ' ') -match [regex]::Escape($secretValue) }).Count -eq 0)
-Assert-True -Name 'P7. the verification script checks the ledger row' -Condition ($Script:VerifyScriptText -match "name IN \('disable_legacy_super_admin_password'\)")
+
+& $newDb '0.3.3'; $Script:FakeDb.SweepRequiresInput = $true
+$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033
+Assert-True -Name 'P7. a sweep that REFUSES without input (pre-release form): fails closed as OperatorInputRequired, rolled back, unchanged' -Condition (-not $r.Succeeded -and $r.FailureKind -eq 'OperatorInputRequired' -and -not $r.DatabaseChanged -and $r.VersionAfter -eq '0.3.3' -and @($Script:FakeDb.Ledger).Count -eq 0)
 
 & $newDb '0.3.3'; $Script:FakeDb.LedgerSkip = $true
-$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033 -SessionSettings $right
-Assert-True -Name 'P7. exit 0 and the version landed, but the ledger row missing: NOT reported as success' -Condition (-not $r.Succeeded -and @($r.PostChainPending) -contains 'disable_legacy_super_admin_password')
+$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $plan033
+Assert-True -Name 'P7. exit 0 and the version landed, but the MANDATORY row missing: NOT reported as success' -Condition (-not $r.Succeeded -and @($r.PostChainPending) -contains $Script:SeedLedger)
 
-$planPost = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps @($pc.PostChainSteps)
-& $newDb '0.3.4'
-$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $planPost -SessionSettings $right
-Assert-True -Name 'P7. post-chain only (database already at 0.3.4): succeeds, version unchanged, reported as DatabaseChanged' -Condition ($r.Succeeded -and $r.VersionBefore -eq '0.3.4' -and $r.VersionAfter -eq '0.3.4' -and $r.DatabaseChanged)
+$planPost = Resolve-DeltaSchemaMigrationPlan -Contract $pc -DatabaseExists $true -DatabaseInitialized $true -CurrentVersion '0.3.4' -PendingPostChainSteps $mandatoryPc
+& $newDb '0.3.4'; $Script:FakeDb.PublishedSeed = $true
+$r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $planPost
+Assert-True -Name 'P7. post-chain only (0.3.4, seed row missing): succeeds without input, version unchanged, DatabaseChanged' -Condition ($r.Succeeded -and $r.VersionBefore -eq '0.3.4' -and $r.VersionAfter -eq '0.3.4' -and $r.DatabaseChanged -and @($Script:FakeDb.Ledger) -contains $Script:SeedLedger)
 & $newDb '0.3.4'
 $r = Invoke-DeltaSchemaMigration -Connection $conn -DatabaseName 'delta_db' -Contract $pc -Plan $planPost -SessionSettings $wrong
-Assert-True -Name 'P7. post-chain only, wrong input: rolled back, verified unchanged (no ledger row added)' -Condition (-not $r.Succeeded -and -not $r.DatabaseChanged -and $r.FailureKind -eq 'OperatorInputIncorrect')
+Assert-True -Name 'P7. post-chain only, wrong supplied value: rolled back, verified unchanged (no ledger row added)' -Condition (-not $r.Succeeded -and -not $r.DatabaseChanged -and $r.FailureKind -eq 'OperatorInputIncorrect')
 Assert-Equal -Name 'P7. an unrelated SQL failure has no operator FailureKind' -Expected '' -Actual "$(Get-DeltaMigrationFailureKind -Output @('ERROR:  relation ""x"" does not exist'))"
+Assert-Equal -Name 'P7. NOTICE lines are parsed from psql output (with and without the file prefix)' -Expected 'a b|c' -Actual ((Get-DeltaPsqlNotices -Output @('psql:f.sql:3: NOTICE:  a b', 'x', 'NOTICE:  c', 'NOTICE:  a b')) -join '|')
 
-# P8. upgrade_database.ps1 Update-DeltaDatabase: prompt, retry, cancel, report
-$Script:LegacyAnswers = New-Object System.Collections.Generic.Queue[object]
-$Script:LegacyPrompts = 0
-function Read-DeltaLegacySuperAdminPassword { param([string]$Reason) $Script:LegacyPrompts++; if ($Script:LegacyAnswers.Count -eq 0) { return $null }; $a = $Script:LegacyAnswers.Dequeue(); if ($null -eq $a) { return $null }; return (ConvertTo-SecureString -String $a -AsPlainText -Force) }
-$answer = { param([object[]]$values) $Script:LegacyAnswers.Clear(); foreach ($v in $values) { $Script:LegacyAnswers.Enqueue($v) }; $Script:LegacyPrompts = 0 }
+# P8. upgrade_database.ps1 Update-DeltaDatabase: unattended - never asks, optional sweep never blocks
+$Script:ReadHostCalls = 0
+function Read-Host { param([string]$Prompt, [switch]$AsSecureString) $Script:ReadHostCalls++; throw "Read-Host must not be called during an upgrade (prompt: $Prompt)" }
 $Script:DeltaRuntimeRoot = $pcRoot
 $singleRuns = { @($Script:PgCalls | Where-Object { $_.Arguments -contains '--single-transaction' }).Count }
 
-& $newDb '0.3.3'; $Script:Console.Clear(); & $answer @('wrong once', $secretValue)
+& $newDb '0.3.3'; $Script:FakeDb.PublishedSeed = $true; $Script:Console.Clear(); $Script:ReadHostCalls = 0
 & $upd @{ ExpectedFromVersion = '0.3.3'; ExpectedTargetVersion = '0.3.4' }
-Assert-True -Name 'P8. 0.3.3 with password accounts: asked before migrating, wrong value retried, then migrated' -Condition ($Script:LegacyPrompts -eq 2 -and (& $singleRuns) -eq 2 -and $Script:FakeDb.Version -eq '0.3.4' -and ($Script:Console -join ' ') -match 'Database migrated successfully')
-Assert-True -Name 'P8. ... the wrong attempt is explained: not the former default, rolled back, unchanged' -Condition (($Script:Console -join ' ') -match 'not the former default super-admin password\. The migration was rolled back; database ''delta_db'' is unchanged at schema 0\.3\.3')
-Assert-True -Name 'P8. ... success reports the ledger verified' -Condition (($Script:Console -join ' ') -match 'Post-chain steps verified as recorded: disable_legacy_super_admin_password')
-Assert-True -Name 'P8. ... and lists the account(s) left without password login, changing nothing' -Condition (($Script:Console -join ' ') -match 'cannot log in with a password' -and ($Script:Console -join ' ') -match 'admin@admin\.com' -and ($Script:Console -join ' ') -match "Reset administrator password")
-Assert-True -Name 'P8. ... the only writes were the migration runs (no account reset/recreate)' -Condition (@($Script:PgCalls | Where-Object { ($_.Arguments -join ' ') -match '(?i)(UPDATE|INSERT INTO)\s+public\.super_admin_users' }).Count -eq 0)
+$said = $Script:Console -join ' '
+Assert-True -Name 'P8. 0.3.3 with password accounts, no input: ONE run, migrated, nothing asked' -Condition ($Script:ReadHostCalls -eq 0 -and (& $singleRuns) -eq 1 -and $Script:FakeDb.Version -eq '0.3.4' -and $said -match 'Database migrated successfully')
+Assert-True -Name 'P8. ... reports the mandatory step verified and the optional sweep skipped (not required)' -Condition ($said -match "Mandatory post-chain steps verified as recorded: $($Script:SeedLedger)" -and $said -match "Optional post-chain step\(s\) skipped, not required: $($Script:SweepLedger)" -and $said -match 'Database notice: Optional super-admin password sweep skipped')
+Assert-True -Name 'P8. ... lists the published-seed account left without password login, changing nothing' -Condition ($said -match 'cannot log in with a password' -and $said -match 'admin@admin\.com' -and $said -match 'Reset administrator password')
+Assert-True -Name 'P8. ... the only writes were the migration run (no account reset/recreate)' -Condition (@($Script:PgCalls | Where-Object { ($_.Arguments -join ' ') -match '(?i)(UPDATE|INSERT INTO)\s+public\.super_admin_users' }).Count -eq 0)
+Assert-True -Name 'P8. ... plan lists each post-chain step as mandatory/optional' -Condition ($said -match "post-chain \(optional\): $([regex]::Escape($Script:RemediationFile))" -and $said -match "post-chain \(mandatory\): $([regex]::Escape($Script:SeedRemediationFile))")
 
-& $newDb '0.3.3'; $Script:Console.Clear(); & $answer @($null)
-Assert-Throws -Name 'P8. empty input cancels: nothing run' -Action { & $upd } -MessagePattern 'canceled.*Nothing was run.*unchanged at schema 0\.3\.3'
-Assert-Equal  -Name 'P8. ... zero migration runs' -Expected 0 -Actual (& $singleRuns)
-
-& $newDb '0.3.3'; $Script:Console.Clear(); & $answer @('a', 'b', 'c')
-Assert-Throws -Name 'P8. three wrong values: stops, rolled back, unchanged, says to verify the value' -Action { & $upd } -MessagePattern '(?s)rolled back\. Database ''delta_db'' is unchanged at schema 0\.3\.3.*not accepted after 3 attempts'
-Assert-True   -Name 'P8. ... exactly three attempts, database still 0.3.3 with no ledger row' -Condition ((& $singleRuns) -eq 3 -and $Script:FakeDb.Version -eq '0.3.3' -and @($Script:FakeDb.Ledger).Count -eq 0)
-
-& $newDb '0.3.4'; $Script:FakeDb.SuperAdminPasswords = $false; $Script:Console.Clear(); & $answer @()
+& $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $Script:Console.Clear()
 & $upd @{ ExpectedFromVersion = '0.3.4'; ExpectedTargetVersion = '0.3.4' }
-Assert-True -Name 'P8. at 0.3.4 with the remediation not recorded and no password accounts: applied without asking' -Condition ($Script:LegacyPrompts -eq 0 -and (& $singleRuns) -eq 1 -and @($Script:FakeDb.Ledger) -contains 'disable_legacy_super_admin_password' -and ($Script:Console -join ' ') -match 'already at schema 0\.3\.4, but post-chain')
-
-& $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @('disable_legacy_super_admin_password'); $Script:Console.Clear(); & $answer @()
+Assert-True -Name 'P8. Current with ONLY the optional sweep marker absent: already current, NO backup-worthy run, nothing asked' -Condition ($Script:ReadHostCalls -eq 0 -and (& $singleRuns) -eq 0 -and ($Script:Console -join ' ') -match 'Database already current' -and ($Script:Console -join ' ') -match "Optional, not recorded : $($Script:SweepLedger) \(not required\)")
 & $upd
-Assert-True -Name 'P8. at 0.3.4 with the remediation recorded: already current, nothing run, nothing asked' -Condition ($Script:LegacyPrompts -eq 0 -and (& $singleRuns) -eq 0 -and ($Script:Console -join ' ') -match 'Database already current')
+Assert-True -Name 'P8. ... and again on a second run (idempotent: never re-forced)' -Condition ((& $singleRuns) -eq 0)
 
-& $newDb '0.3.3'; $Script:FakeDb.SuperAdminPasswords = $false; $Script:Console.Clear(); & $answer @()
-& $upd
-Assert-True -Name 'P8. 0.3.3 without password accounts: migrated without asking' -Condition ($Script:LegacyPrompts -eq 0 -and $Script:FakeDb.Version -eq '0.3.4' -and @($Script:FakeDb.Ledger) -contains 'disable_legacy_super_admin_password')
+& $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SweepLedger); $Script:FakeDb.PublishedSeed = $true; $Script:Console.Clear()
+& $upd @{ ExpectedFromVersion = '0.3.4'; ExpectedTargetVersion = '0.3.4' }
+Assert-True -Name 'P8. 0.3.4 with the MANDATORY seed remediation missing: post-chain-only run, applied without asking' -Condition ($Script:ReadHostCalls -eq 0 -and (& $singleRuns) -eq 1 -and @($Script:FakeDb.Ledger) -contains $Script:SeedLedger -and ($Script:Console -join ' ') -match 'already at schema 0\.3\.4, but post-chain')
 
-# The pre-check finds no super_admin_users table, but the step itself still
-# sees password accounts and refuses: asked once, then retried.
-& $newDb '0.3.3'; $Script:FakeDb.SuperAdminTable = $false; $Script:Console.Clear(); & $answer @($secretValue)
+& $newDb '0.3.3'; $Script:FakeDb.SweepRequiresInput = $true; $Script:Console.Clear()
+Assert-Throws -Name 'P8. an artifact whose sweep refuses without input: FAILED, rolled back, unchanged, explained (never prompts)' -Action { & $upd } -MessagePattern '(?s)rolled back\. Database ''delta_db'' is unchanged at schema 0\.3\.3.*refused to run without operator input.*never collects that value'
+Assert-True   -Name 'P8. ... exactly one attempt, no prompt, no ledger row' -Condition ((& $singleRuns) -eq 1 -and $Script:ReadHostCalls -eq 0 -and @($Script:FakeDb.Ledger).Count -eq 0)
+
+& $newDb '0.3.3'; $Script:FakeDb.SuperAdminPasswords = $false; $Script:Console.Clear()
 & $upd
-Assert-True -Name 'P8. step refuses for lack of input the pre-check did not foresee: asked once, retried, migrated' -Condition ($Script:LegacyPrompts -eq 1 -and (& $singleRuns) -eq 2 -and $Script:FakeDb.Version -eq '0.3.4')
-Assert-True -Name 'P8. the operator value never appears in console output' -Condition (($Script:Console -join "`n") -notmatch [regex]::Escape($secretValue))
-Remove-Item function:\Read-DeltaLegacySuperAdminPassword
+Assert-True -Name 'P8. 0.3.3 without password accounts: migrated, both rows recorded, nothing skipped' -Condition ($Script:FakeDb.Version -eq '0.3.4' -and @($Script:FakeDb.Ledger) -contains $Script:SweepLedger -and @($Script:FakeDb.Ledger) -contains $Script:SeedLedger -and ($Script:Console -join ' ') -notmatch 'skipped, not required')
+Remove-Item function:\Read-Host
+$upgradeSrc = Get-Content -LiteralPath $upgradePath -Raw
+Assert-True -Name 'P8. upgrade_database.ps1 has no former-password prompt and passes no session settings' -Condition ($upgradeSrc -notmatch 'Read-DeltaLegacySuperAdminPassword' -and $upgradeSrc -notmatch '-SessionSettings' -and (Get-Content -LiteralPath (Join-Path $Script:RepoRoot "lib\DeltaDatabaseMigration.ps1") -Raw) -notmatch "function Read-DeltaLegacySuperAdminPassword")
 
 # P9. The real Invoke-DeltaPgCommand: PGOPTIONS only for the call, escaped, restored, redacted
 $probe = Join-Path $Script:Sandbox 'pgoptions-probe.ps1'
@@ -1569,8 +1664,7 @@ Assert-True -Name 'P10. fresh install offers the reset flow''s secure generator 
 Assert-True -Name 'P10. ... the generated password is shown once, only after the account was stored' -Condition ($setAdminText.IndexOf('Write-Host $generatedPlain') -gt $setAdminText.IndexOf("Administrator account configured successfully") -and $setAdminText.IndexOf("Administrator account configured successfully") -gt 0)
 Assert-Equal -Name 'P10. ... the generator yields exactly 20 characters' -Expected 20 -Actual (New-DeltaRandomPassword -ByteLength 15).Length
 $libDbText = Get-Content -LiteralPath (Join-Path $Script:RepoRoot 'lib\DeltaDatabaseMigration.ps1') -Raw
-Assert-True -Name 'P10. the former-password prompt refuses only when nobody can be asked (-NonInteractive, or a console host without a desktop); remote sessions forward the prompt' -Condition ((Import-FunctionFromScript -Path (Join-Path $Script:RepoRoot 'lib\DeltaDatabaseMigration.ps1') -FunctionName 'Read-DeltaLegacySuperAdminPassword') -match 'Test-DeltaOperatorPromptAvailable' -and $libDbText -match "\`$Host\.Name -ne 'ConsoleHost'" -and $libDbText -match "'\^-noni'")
-Assert-True -Name 'P10. ... and this interactive test session can prompt' -Condition (Test-DeltaOperatorPromptAvailable)
+Assert-True -Name 'P10. the installer has no former-password prompt any more (official 0.3.4 upgrades run unattended)' -Condition ($libDbText -notmatch 'function (Read-DeltaLegacySuperAdminPassword|Test-DeltaOperatorPromptAvailable)' -and (Get-Content -LiteralPath $setupPath -Raw) -notmatch 'Read-DeltaLegacySuperAdminPassword')
 $resetText = Import-FunctionFromScript -Path $setupPath -FunctionName 'Invoke-DeltaAdminPasswordReset'
 Assert-True -Name 'P10. reset flow offers to create a missing account (explicit yes, no Stop-Setup on "does not exist")' -Condition ($resetText -match 'Read-DeltaYesNoConfirmation' -and $resetText -match 'Create it now' -and $resetText -notmatch [regex]::Escape("Stop-Setup `"The administrator account '`$adminEmail' does not exist"))
 $upgradeText = Get-Content -LiteralPath $upgradePath -Raw
@@ -1585,24 +1679,36 @@ $Script:DeltaArtifactContract = $pc
 $Script:DeltaRuntimeRoot = New-FakeAppRoot -Name 'app-p11' -Version '0.3.4'
 & $resetPlan; & $newDb '0.3.4'; $Script:PostgresReuseMode = $true; $Script:FakeUrlComponents = [pscustomobject]@{ DatabaseName = 'delta_db' }; $Script:Console.Clear()
 Resolve-DeltaDatabasePlan
-Assert-True -Name 'P11. setup: database at 0.3.4 with the remediation pending -> post-chain-only Migrate, backed up' -Condition ($Script:DeltaDatabasePlan.Action -eq 'Migrate' -and $Script:DeltaDatabasePlan.PostChainOnly -and $Script:BackupCalls -eq 1)
-Assert-True -Name 'P11. ... and warns up front that the former default super-admin password will be asked for' -Condition (($Script:Console -join ' ') -match 'asked for the former default' -and ($Script:Console -join ' ') -match 'post-chain: ' )
+Assert-True -Name 'P11. setup: database at 0.3.4 with the mandatory seed remediation pending -> post-chain-only Migrate, backed up' -Condition ($Script:DeltaDatabasePlan.Action -eq 'Migrate' -and $Script:DeltaDatabasePlan.PostChainOnly -and $Script:BackupCalls -eq 1)
+Assert-True -Name 'P11. ... shows the mandatory step, reports the optional one as not required, and announces NO password prompt' -Condition (($Script:Console -join ' ') -match "post-chain: $([regex]::Escape($Script:SeedRemediationFile)) \(mandatory" -and ($Script:Console -join ' ') -match 'not required, no input is asked for' -and ($Script:Console -join ' ') -notmatch 'asked for the former default')
+& $resetPlan; & $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $Script:PostgresReuseMode = $true; $Script:FakeUrlComponents = [pscustomobject]@{ DatabaseName = 'delta_db' }; $Script:Console.Clear()
+Resolve-DeltaDatabasePlan
+Assert-True -Name 'P11. setup: 0.3.4 with only the optional sweep marker absent -> Current, NOT re-migrated (backup still taken as for any update)' -Condition ($Script:DeltaDatabasePlan.Action -eq 'Current' -and -not $Script:DeltaDatabasePlan.PostChainOnly -and (@($Script:DeltaPostChainRecordedBefore) -join ',') -eq $Script:SeedLedger)
 & $resetPlan; & $newDb '0.3.4'; $Script:PostgresReuseMode = $false; $Script:FakeUrlComponents = $null; $Script:FakeExistingChoice = 'Keep'
 Assert-Throws -Name 'P11. setup: Keep is refused while a post-chain step is pending' -Action { Resolve-DeltaDatabasePlan } -MessagePattern 'have not been applied to it yet'
-& $resetPlan; & $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @('disable_legacy_super_admin_password'); $Script:FakeExistingChoice = 'Keep'
+& $resetPlan; & $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $Script:FakeExistingChoice = 'Keep'
 Resolve-DeltaDatabasePlan
-Assert-True -Name 'P11. setup: Keep accepted once every post-chain step is recorded' -Condition ($Script:DeltaDatabaseDecision -eq 'Keep' -and $Script:DeltaDatabasePlan.Action -eq 'Current')
+Assert-True -Name 'P11. setup: Keep accepted once every MANDATORY post-chain step is recorded (optional sweep marker absent)' -Condition ($Script:DeltaDatabaseDecision -eq 'Keep' -and $Script:DeltaDatabasePlan.Action -eq 'Current')
 $Script:FakeExistingChoice = 'Upgrade'; $Script:PostgresReuseMode = $true
 
 # Invoke-DeltaDatabaseUpgrade: post-chain-only success counts as a database change
 $Script:ProjectRoot = $fakeRoot
 $Script:DeltaDatabasePlan = $planPost
 $Script:DeltaDeploymentState = New-DeltaDeploymentState
+$Script:DeltaPostChainRecordedBefore = @()
 & $newDb '0.3.4'; $fdb = $Script:FakeDb
-$global:DeltaTestUpgradeHook = { $fdb.LedgerExists = $true; $fdb.Ledger = @('disable_legacy_super_admin_password'); $fdb.DisabledAccounts = @('admin@admin.com') }.GetNewClosure(); $global:DeltaTestUpgradeExit = 0
+$global:DeltaTestUpgradeHook = { $fdb.LedgerExists = $true; $fdb.Ledger = @('disable_published_super_admin_seeds'); $fdb.DisabledAccounts = @('admin@admin.com') }.GetNewClosure(); $global:DeltaTestUpgradeExit = 0
 Invoke-DeltaDatabaseUpgrade -DatabaseName 'delta_db' -SuperuserPassword $Script:Secret
 Assert-True -Name 'P11. setup: post-chain-only migration that committed is recorded as DatabaseChanged (no automatic file rollback)' -Condition ($Script:DeltaDeploymentState.DatabaseMutationStarted -and $Script:DeltaDeploymentState.DatabaseChanged -and $Script:DeltaDeploymentState.DatabaseVersionAfter -eq '0.3.4')
 Assert-Equal -Name 'P11. setup: disabled super-admin accounts are read after the upgrade (read-only)' -Expected 'admin@admin.com' -Actual ($Script:DeltaDisabledSuperAdminAccounts -join ',')
+Assert-Equal -Name 'P11. ... and the run records WHICH post-chain rows it committed (for the rollback security note)' -Expected $Script:SeedLedger -Actual (@($Script:DeltaDeploymentState.PostChainApplied) -join ',')
+$Script:DeltaDeploymentState = New-DeltaDeploymentState
+$Script:DeltaPostChainRecordedBefore = @($Script:SeedLedger)
+& $newDb '0.3.4'; $Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $fdb = $Script:FakeDb
+$global:DeltaTestUpgradeHook = { $fdb.Ledger = @('disable_published_super_admin_seeds', 'disable_legacy_super_admin_password') }.GetNewClosure(); $global:DeltaTestUpgradeExit = 0
+Invoke-DeltaDatabaseUpgrade -DatabaseName 'delta_db' -SuperuserPassword $Script:Secret
+Assert-True -Name 'P11. setup: a newly recorded OPTIONAL row is still a committed database change' -Condition ($Script:DeltaDeploymentState.DatabaseChanged -and (@($Script:DeltaDeploymentState.PostChainApplied) -join ',') -eq $Script:SweepLedger) -Detail "changed=$($Script:DeltaDeploymentState.DatabaseChanged) applied=$(@($Script:DeltaDeploymentState.PostChainApplied) -join ',') ledger=$(@($Script:FakeDb.Ledger) -join ',') before=$(@($Script:DeltaPostChainRecordedBefore) -join ',')"
+$Script:DeltaPostChainRecordedBefore = @()
 $Script:DeltaDeploymentState = New-DeltaDeploymentState
 & $newDb '0.3.4'
 $global:DeltaTestUpgradeHook = { }; $global:DeltaTestUpgradeExit = 1
@@ -1616,10 +1722,10 @@ $Script:DeltaDatabaseName = 'delta_db'
 $Script:DeltaSkipManagedInstanceRestart = $false
 $Script:DeltaDeploymentState = New-DeltaDeploymentState
 & $newDb '0.3.4'
-Assert-Throws -Name 'P11. activation refused when the database is at 0.3.4 but the remediation is not recorded' -Action { Confirm-DeltaDeploymentActivated } -MessagePattern 'not recorded in delta_migrations\.applied: disable_legacy_super_admin_password'
-$Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @('disable_legacy_super_admin_password')
+Assert-Throws -Name 'P11. activation refused when the database is at 0.3.4 but the MANDATORY seed remediation is not recorded' -Action { Confirm-DeltaDeploymentActivated } -MessagePattern 'not recorded in delta_migrations\.applied: disable_published_super_admin_seeds.'
+$Script:FakeDb.LedgerExists = $true; $Script:FakeDb.Ledger = @($Script:SeedLedger); $Script:Console.Clear()
 Confirm-DeltaDeploymentActivated
-Assert-True -Name 'P11. activation verified once version and ledger both match' -Condition $Script:DeltaDeploymentState.Activated
+Assert-True -Name 'P11. activation verified with the mandatory row only (optional sweep marker absent is NOT incomplete)' -Condition ($Script:DeltaDeploymentState.Activated -and ($Script:Console -join ' ') -match "Optional: $($Script:SweepLedger) not applied \(not required\)")
 
 # Show-DeltaDisabledAdminAccountNotice: explicit consent only
 $Script:DeltaAdminAccountEmail = 'admin@admin.com'
@@ -1714,7 +1820,24 @@ if ($LiveDatabase) {
         return (Resolve-DeltaSchemaMigrationPlan -Contract $contract -DatabaseExists $true -DatabaseInitialized $s.Initialized -CurrentVersion $s.Version -PendingPostChainSteps @($p.Pending))
     }
     $pending = { param($db) @((Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $toC).Pending).Count }
-    $needsInput = { param($db) @((Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $toC).RequiredSettings) -contains $setting }
+    $optionalUnrecorded = { param($db) (@((Get-DeltaPostChainState -Connection $live -DatabaseName $db -Contract $toC).OptionalUnrecorded) | ForEach-Object { $_.LedgerName }) -join ',' }
+    $ledgerRows = { param($db) if ((& $q $db "SELECT (to_regclass('delta_migrations.applied') IS NOT NULL);") -eq 't') { & $q $db "SELECT coalesce(string_agg(name, ',' ORDER BY name), '') FROM delta_migrations.applied;" } else { '(no ledger table)' } }
+    # Published seed fingerprints: read from the To artifact's own mandatory
+    # step (SHA-256 of the published bcrypt strings - public release data).
+    $seedFingerprints = @()
+    foreach ($p in @(Get-DeltaMandatoryPostChainSteps -Contract $toC)) {
+        $seedFingerprints += @([regex]::Matches((Get-Content -LiteralPath $p.Path -Raw), "'([0-9a-f]{64})'") | ForEach-Object { $_.Groups[1].Value })
+    }
+    $fpList = ($seedFingerprints | Select-Object -Unique | ForEach-Object { "'$_'" }) -join ', '
+    $publishedCount = { param($db) if (-not $fpList) { '0' } else { & $q $db "SELECT count(*) FROM public.super_admin_users WHERE encode(sha256(convert_to(password, 'UTF8')), 'hex') IN ($fpList);" } }
+    # A published seed string as shipped in the From artifact's own schema
+    # (public release data, e.g. v0.3.3's admin@admin.com row), if any.
+    $publishedSeed = $null
+    foreach ($m in [regex]::Matches((Get-Content -LiteralPath $fromC.SeedScriptPath -Raw), '\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}')) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($m.Value))) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+        if ($seedFingerprints -contains $hex) { $publishedSeed = $m.Value; break }
+    }
     # Runs a psql script with one extra variable in that child's environment
     # only (the administrator password, a TEST-ONLY generated value).
     $runWithAdminPassword = {
@@ -1749,23 +1872,29 @@ if ($LiveDatabase) {
             Assert-True -Name "L. created scratch database $db" -Condition ($r.ExitCode -eq 0) -Detail ($r.Output -join ' ')
         }
 
-        # ---- L1. Upgrade: From schema -> To schema --------------------------
+        # ---- L1. Upgrade: From schema -> To schema (unattended) ------------
         $r = & $restoreSchema $dbMain $fromC.SeedScriptPath
         Assert-True  -Name "L1. $($fromC.PackageVersion) schema restored" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
         Assert-Equal -Name "L1. restored schema is at the $($fromC.PackageVersion) contract target" -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
         $null = & $q $dbMain "CREATE TABLE zz_migration_marker (id int PRIMARY KEY, note text); INSERT INTO zz_migration_marker SELECT g, 'row ' || g FROM generate_series(1, 50) g;"
+        # a ROTATED super-admin password (random, test-only, nobody knows it): must survive
+        $null = & $q $dbMain "INSERT INTO public.super_admin_users (first_name, last_name, email, password) VALUES ('live', 'rotated', 'delta-live-rotated@example.invalid', crypt(gen_random_uuid()::text, gen_salt('bf', 10)));"
+        $rotatedSql = "SELECT password FROM public.super_admin_users WHERE email = 'delta-live-rotated@example.invalid';"
+        $rotatedBefore = & $q $dbMain $rotatedSql
         $markerSql = "SELECT md5(string_agg(id || ':' || note, ',' ORDER BY id)) FROM zz_migration_marker;"
         $markerBefore = & $q $dbMain $markerSql
         $sigBefore = & $q $dbMain $schemaSignature
         $adminBefore = & $q $dbMain $adminSig
-        & $info "$($fromC.PackageVersion) database: $(& $q $dbMain $adminCount) super-admin row(s), $(& $q $dbMain $blankCount) without password"
+        $ledgerBefore = & $ledgerRows $dbMain
+        $publishedBefore = & $publishedCount $dbMain
+        & $info "$($fromC.PackageVersion) database: $(& $q $dbMain $adminCount) super-admin row(s), $(& $q $dbMain $blankCount) without password, $publishedBefore still on a published seed"
         $unchanged = {
             param($label, $res)
             Assert-True  -Name "L1. [$label] rolled back: DatabaseChanged false, version still $($fromC.TargetSchemaVersion)" -Condition ($res -and -not $res.DatabaseChanged -and (& $q $dbMain 'SELECT version_no FROM dts_system_info;') -eq $fromC.TargetSchemaVersion)
             Assert-Equal -Name "L1. [$label] schema signature identical to before" -Expected $sigBefore -Actual (& $q $dbMain $schemaSignature)
             Assert-Equal -Name "L1. [$label] data intact" -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
             Assert-Equal -Name "L1. [$label] super-admin rows untouched" -Expected $adminBefore -Actual (& $q $dbMain $adminSig)
-            if ($hasPost) { Assert-True -Name "L1. [$label] no ledger row recorded" -Condition ((& $pending $dbMain) -eq @($toC.PostChainSteps).Count) }
+            Assert-Equal -Name "L1. [$label] ledger untouched" -Expected $ledgerBefore -Actual (& $ledgerRows $dbMain)
         }
 
         if (@($toC.Steps).Count -gt 0) {
@@ -1776,7 +1905,7 @@ if ($LiveDatabase) {
             $brokenC = Get-DeltaArtifactSchemaContract -RuntimeDirectory $broken
             $plan = & $planFor $dbMain $brokenC
             Assert-Equal -Name "L1. plan $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) is a Migrate" -Expected 'Migrate' -Actual $plan.Action
-            $res = & $migrate $dbMain $brokenC $plan $correct 'injected-failure'
+            $res = & $migrate $dbMain $brokenC $plan $null 'injected-failure'
             Assert-True -Name 'L1. [injected failure in the last chain step] migration fails' -Condition ($res -and -not $res.Succeeded)
             & $unchanged 'injected failure' $res
         }
@@ -1787,47 +1916,50 @@ if ($LiveDatabase) {
 
         $plan = & $planFor $dbMain $toC
         Assert-Equal -Name "L1. plan for the real migration is Migrate" -Expected 'Migrate' -Actual $plan.Action
-        $migrated = $false
-        if ($hasPost -and (& $needsInput $dbMain)) {
-            & $info 'the legacy super-admin remediation needs operator input for this database'
-            $res = & $migrate $dbMain $toC $plan $null 'no-input'
-            Assert-Equal -Name 'L1. [no input] refused as OperatorInputRequired' -Expected 'OperatorInputRequired' -Actual $(if ($res) { $res.FailureKind })
-            & $unchanged 'no input' $res
+        $hasOptional = @(Get-DeltaOptionalPostChainSteps -Contract $toC).Count -gt 0
+        if ($hasOptional) {
+            # An INCORRECT supplied value (a test fixture, not a guess) must
+            # still fail the whole transaction.
             $res = & $migrate $dbMain $toC $plan $wrongValue 'wrong-input'
-            Assert-Equal -Name 'L1. [wrong input] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
-            & $unchanged 'wrong input' $res
-            if ($correct) {
-                $res = & $migrate $dbMain $toC $plan $correct 'correct-input'
-                Assert-True -Name "L1. [correct input, retry after two rollbacks] migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds" -Condition ($res -and $res.Succeeded) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
-                $migrated = [bool]($res -and $res.Succeeded)
-                if ($migrated) { & $info "after the remediation: $(& $q $dbMain $blankCount) of $(& $q $dbMain $adminCount) super-admin row(s) without password login" }
-            }
-            else { & $skip 'L1. correct former default value: successful migration' 'no -PromptLegacySuperAdminPassword / -LegacySuperAdminPassword value given' }
+            Assert-Equal -Name 'L1. [incorrect supplied value] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
+            & $unchanged 'incorrect value' $res
         }
-        else {
-            $res = & $migrate $dbMain $toC $plan $null 'migrate'
-            Assert-True -Name "L1. real migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds (no input needed)" -Condition ($res -and $res.Succeeded) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
-            $migrated = [bool]($res -and $res.Succeeded)
-        }
+        # The installer's way: no input at all.
+        $res = & $migrate $dbMain $toC $plan $null 'unattended'
+        Assert-True -Name "L1. [unattended, no input] migration $($fromC.TargetSchemaVersion) -> $($toC.TargetSchemaVersion) succeeds" -Condition ($res -and $res.Succeeded) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+        $migrated = [bool]($res -and $res.Succeeded)
 
         if ($migrated) {
             Assert-Equal -Name 'L1. ... lands on the target' -Expected $toC.TargetSchemaVersion -Actual (& $q $dbMain 'SELECT version_no FROM dts_system_info;')
             Assert-Equal -Name 'L1. ... operator data preserved' -Expected $markerBefore -Actual (& $q $dbMain $markerSql)
-            if ($hasPost) { Assert-Equal -Name 'L1. ... every post-chain ledger row recorded' -Expected 0 -Actual (& $pending $dbMain) }
-            Assert-Equal -Name 'L1. ... a re-run plans Current (idempotent)' -Expected 'Current' -Actual (& $planFor $dbMain $toC).Action
+            Assert-Equal -Name 'L1. ... a ROTATED super-admin password is preserved byte for byte' -Expected $rotatedBefore -Actual (& $q $dbMain $rotatedSql)
             if ($hasPost) {
-                # Already-applied idempotence of the step itself: run each
-                # post-chain file again, alone, with NO operator input. The
-                # ledger guard must return before the input check.
+                Assert-Equal -Name 'L1. ... every MANDATORY post-chain row recorded' -Expected 0 -Actual (& $pending $dbMain)
+                Assert-Equal -Name 'L1. ... no account is still on a published seed (disabled by the mandatory step)' -Expected '0' -Actual (& $publishedCount $dbMain)
+                if ([int]$publishedBefore -gt 0) {
+                    Assert-True -Name "L1. ... the $publishedBefore published-seed account(s) now have password login disabled" -Condition ([int](& $q $dbMain $blankCount) -ge [int]$publishedBefore)
+                }
+                if ($hasOptional) {
+                    Assert-Equal -Name 'L1. ... the optional sweep SKIPPED without input: no ledger row' -Expected ((Get-DeltaOptionalPostChainSteps -Contract $toC | ForEach-Object { $_.LedgerName }) -join ',') -Actual (& $optionalUnrecorded $dbMain)
+                    Assert-True  -Name 'L1. ... and said so (NOTICE surfaced)' -Condition ((@($res.Notices) -join ' ') -match 'sweep skipped') -Detail (@($res.Notices) -join ' | ')
+                }
+            }
+            Assert-Equal -Name 'L1. ... a re-run plans Current although the optional marker is absent (idempotent, no forced re-run)' -Expected 'Current' -Actual (& $planFor $dbMain $toC).Action
+            if ($hasPost) {
+                # Each post-chain file again, alone, without input: no-op.
                 $adminMid = & $q $dbMain $adminSig
+                $ledgerMid = & $ledgerRows $dbMain
                 $bk = Backup-DeltaDatabase -Connection $live -DatabaseName $dbMain -DestinationFile (Join-Path $Script:Sandbox "live-$dbMain-rerun.dump")
-                Assert-True -Name 'L1. [re-run post-chain step] verified backup taken first' -Condition $bk.Succeeded -Detail $bk.Error
+                Assert-True -Name 'L1. [re-run post-chain steps] verified backup taken first' -Condition $bk.Succeeded -Detail $bk.Error
                 foreach ($p in @($toC.PostChainSteps)) {
                     $r = Invoke-DeltaPgCommand -FilePath $psql -Password $PostgresPassword -Arguments ($base + @('-d', $dbMain, '--no-psqlrc', '--set', 'ON_ERROR_STOP=on', '--single-transaction', '-q', '-f', $p.Path))
-                    Assert-True -Name "L1. [re-run] $($p.File) again, without input: no-op success" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 4) -join ' ')
+                    Assert-True -Name "L1. [re-run] $($p.File) again, without input: success" -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 4) -join ' ')
                 }
                 Assert-Equal -Name 'L1. [re-run] super-admin rows unchanged' -Expected $adminMid -Actual (& $q $dbMain $adminSig)
-                Assert-Equal -Name 'L1. [re-run] ledger still holds exactly one row per step' -Expected "$(@($toC.PostChainSteps).Count)" -Actual (& $q $dbMain 'SELECT count(*) FROM delta_migrations.applied;')
+                Assert-Equal -Name 'L1. [re-run] ledger unchanged' -Expected $ledgerMid -Actual (& $ledgerRows $dbMain)
+            }
+            if ($correct -and $hasOptional) {
+                & $skip 'L1. correct former default value' 'the unattended migration already completed on this database; the correct-value sweep is exercised in L3'
             }
         }
         else { & $skip 'L1. post-migration checks (target, data, ledger, Current, re-run)' 'the migration was not run to completion' }
@@ -1838,6 +1970,7 @@ if ($LiveDatabase) {
         Assert-True  -Name 'L1. the pre-migration backup restores' -Condition ($r.ExitCode -eq 0) -Detail (($r.Output | Select-Object -Last 5) -join ' ')
         Assert-Equal -Name 'L1. ... to the pre-migration schema' -Expected $fromC.TargetSchemaVersion -Actual (& $q $dbRestore 'SELECT version_no FROM dts_system_info;')
         Assert-Equal -Name 'L1. ... with the data' -Expected $markerBefore -Actual (& $q $dbRestore $markerSql)
+        Assert-Equal -Name 'L1. ... and the pre-migration super-admin rows (a rollback re-enables what the upgrade disabled)' -Expected $adminBefore -Actual (& $q $dbRestore $adminSig)
 
         # ---- L2. Fresh To schema + administrator create-or-update ------------
         $r = & $restoreSchema $dbFresh $toC.SeedScriptPath
@@ -1845,7 +1978,8 @@ if ($LiveDatabase) {
         $fs = Get-DeltaDatabaseSchemaState -Connection $live -DatabaseName $dbFresh
         Assert-Equal -Name 'L2. fresh database is at the contract target' -Expected $toC.TargetSchemaVersion -Actual $fs.Version
         if ($hasPost) {
-            Assert-Equal -Name 'L2. fresh database recorded every post-chain step the schema includes' -Expected 0 -Actual (& $pending $dbFresh)
+            Assert-Equal -Name 'L2. fresh database recorded every MANDATORY post-chain step the schema includes' -Expected 0 -Actual (& $pending $dbFresh)
+            Assert-Equal -Name 'L2. ... and, with no super-admin account yet, the optional sweep recorded itself too' -Expected '' -Actual (& $optionalUnrecorded $dbFresh)
             & $info "fresh $($toC.PackageVersion) schema seeds $(& $q $dbFresh $adminCount) super-admin row(s)"
         }
         Assert-Equal -Name 'L2. fresh database: migration check says Current' -Expected 'Current' -Actual (& $planFor $dbFresh $toC).Action
@@ -1860,50 +1994,69 @@ if ($LiveDatabase) {
         Assert-True -Name 'L2. ... stored as bcrypt ($2a$10$...), never as plain text' -Condition ((& $q $dbFresh "SELECT password ~ '^\`$2[aby]\`$10\`$' FROM public.super_admin_users WHERE email = 'admin@admin.com';") -eq 't')
         $testPw = $null
 
-        # ---- L3. Database at the target with the ledger row missing ---------
+        # ---- L3. Database at the target: mandatory row missing vs optional only
         if ($hasPost) {
             $r = Invoke-DeltaPgCommand -FilePath $createdb -Password $PostgresPassword -Arguments ($base + @($dbTarget))
             Assert-True -Name "L3. created scratch database $dbTarget" -Condition ($r.ExitCode -eq 0) -Detail ($r.Output -join ' ')
             $r = & $restoreSchema $dbTarget $toC.SeedScriptPath
             Assert-True -Name "L3. $($toC.PackageVersion) schema restored" -Condition ($r.ExitCode -eq 0)
-            $names = (@($toC.PostChainSteps) | ForEach-Object { "'$($_.LedgerName)'" }) -join ', '
-            $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($names);"
-            # a password account whose password nobody knows (random, test-only)
-            $null = & $q $dbTarget "INSERT INTO public.super_admin_users (first_name, last_name, email, password) VALUES ('live', 'test', 'delta-live-test@example.invalid', crypt(gen_random_uuid()::text, gen_salt('bf', 10)));"
+            $allNames = (@($toC.PostChainSteps) | ForEach-Object { "'$($_.LedgerName)'" }) -join ', '
+            $mandNames = (@(Get-DeltaMandatoryPostChainSteps -Contract $toC) | ForEach-Object { "'$($_.LedgerName)'" }) -join ', '
+            $optNames = (@(Get-DeltaOptionalPostChainSteps -Contract $toC) | ForEach-Object { "'$($_.LedgerName)'" }) -join ', '
+            # a rotated password nobody knows (random, test-only) ...
+            $null = & $q $dbTarget "INSERT INTO public.super_admin_users (first_name, last_name, email, password) VALUES ('live', 'rotated', 'delta-live-rotated@example.invalid', crypt(gen_random_uuid()::text, gen_salt('bf', 10)));"
+            # ... and, when the From schema ships one, an account still on a published seed
+            if ($publishedSeed) {
+                $null = & $q $dbTarget "INSERT INTO public.super_admin_users (first_name, last_name, email, password) VALUES ('live', 'seed', 'delta-live-seed@example.invalid', '$publishedSeed');"
+            }
+            else { & $info "no published seed string found in the $($fromC.PackageVersion) schema; L3 seeds only a rotated account" }
+
+            if ($optNames) {
+                # Current + ONLY the optional marker absent: must stay Current.
+                $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($optNames);"
+                Assert-Equal -Name 'L3. at the target, mandatory recorded, optional sweep marker absent -> Current (no backup, no re-run)' -Expected 'Current' -Actual (& $planFor $dbTarget $toC).Action
+            }
+
+            $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($allNames);"
             $tAdmin = & $q $dbTarget $adminSig
             $tSig = & $q $dbTarget $schemaSignature
+            $tRotated = & $q $dbTarget $rotatedSql
             $plan = & $planFor $dbTarget $toC
-            Assert-True -Name 'L3. at the target with the ledger row missing: post-chain-only Migrate' -Condition ($plan.Action -eq 'Migrate' -and $plan.PostChainOnly -and @($plan.Steps).Count -eq 0)
-            Assert-True -Name 'L3. ... operator input detected as required (a password account exists)' -Condition (& $needsInput $dbTarget)
-            $t3 = {
-                param($label, $res)
-                Assert-True  -Name "L3. [$label] rolled back: DatabaseChanged false, ledger row still missing" -Condition ($res -and -not $res.DatabaseChanged -and (& $pending $dbTarget) -eq @($toC.PostChainSteps).Count)
-                Assert-Equal -Name "L3. [$label] super-admin rows untouched" -Expected $tAdmin -Actual (& $q $dbTarget $adminSig)
-                Assert-Equal -Name "L3. [$label] version unchanged" -Expected $toC.TargetSchemaVersion -Actual (& $q $dbTarget 'SELECT version_no FROM dts_system_info;')
+            Assert-True -Name 'L3. at the target with the MANDATORY row missing: post-chain-only Migrate' -Condition ($plan.Action -eq 'Migrate' -and $plan.PostChainOnly -and @($plan.Steps).Count -eq 0)
+            if ($optNames) {
+                $res = & $migrate $dbTarget $toC $plan $wrongValue 'target-wrong-input'
+                Assert-Equal -Name 'L3. [incorrect supplied value] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
+                Assert-True  -Name 'L3. [incorrect supplied value] rolled back: DatabaseChanged false, no ledger row, accounts untouched' -Condition ($res -and -not $res.DatabaseChanged -and (& $pending $dbTarget) -eq @(Get-DeltaMandatoryPostChainSteps -Contract $toC).Count -and (& $q $dbTarget $adminSig) -eq $tAdmin)
             }
-            $res = & $migrate $dbTarget $toC $plan $null 'target-no-input'
-            Assert-Equal -Name 'L3. [no input] refused as OperatorInputRequired' -Expected 'OperatorInputRequired' -Actual $(if ($res) { $res.FailureKind })
-            & $t3 'no input' $res
-            $res = & $migrate $dbTarget $toC $plan $wrongValue 'target-wrong-input'
-            Assert-Equal -Name 'L3. [wrong input] refused as OperatorInputIncorrect' -Expected 'OperatorInputIncorrect' -Actual $(if ($res) { $res.FailureKind })
-            & $t3 'wrong input' $res
-            if ($correct) {
-                $res = & $migrate $dbTarget $toC $plan $correct 'target-correct-input'
-                Assert-True  -Name 'L3. [correct input] post-chain-only migration succeeds, recorded as a database change' -Condition ($res -and $res.Succeeded -and $res.DatabaseChanged) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
-                Assert-Equal -Name 'L3. ... a rotated (non-default) password is NOT disabled' -Expected $tAdmin -Actual (& $q $dbTarget $adminSig)
-                Assert-Equal -Name 'L3. ... ledger row recorded' -Expected 0 -Actual (& $pending $dbTarget)
-                $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($names);"
+            $res = & $migrate $dbTarget $toC $plan $null 'target-unattended'
+            Assert-True  -Name 'L3. [unattended] post-chain-only migration succeeds without input, recorded as a database change' -Condition ($res -and $res.Succeeded -and $res.DatabaseChanged) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+            Assert-Equal -Name 'L3. ... version unchanged, schema signature unchanged (data-only steps)' -Expected "$($toC.TargetSchemaVersion)|$tSig" -Actual "$(& $q $dbTarget 'SELECT version_no FROM dts_system_info;')|$(& $q $dbTarget $schemaSignature)"
+            Assert-Equal -Name 'L3. ... the rotated password is NOT disabled' -Expected $tRotated -Actual (& $q $dbTarget $rotatedSql)
+            if ($publishedSeed) {
+                Assert-Equal -Name 'L3. ... the published-seed account IS disabled (password login off)' -Expected '' -Actual (& $q $dbTarget "SELECT password FROM public.super_admin_users WHERE email = 'delta-live-seed@example.invalid';")
             }
-            else { & $skip 'L3. correct former default value at the target' 'no -PromptLegacySuperAdminPassword / -LegacySuperAdminPassword value given' }
+            Assert-Equal -Name 'L3. ... mandatory row recorded' -Expected 0 -Actual (& $pending $dbTarget)
+            if ($optNames) { Assert-Equal -Name 'L3. ... optional sweep skipped (password accounts exist, no input): no row' -Expected ($optNames -replace "'", '') -Actual (& $optionalUnrecorded $dbTarget) }
+            Assert-Equal -Name 'L3. ... then Current, and stays Current' -Expected 'Current|Current' -Actual "$((& $planFor $dbTarget $toC).Action)|$((& $planFor $dbTarget $toC).Action)"
 
-            # no password account at all: applied without any input
-            $null = & $q $dbTarget "DELETE FROM public.super_admin_users WHERE email = 'delta-live-test@example.invalid';"
-            Assert-True -Name 'L3. without password accounts no operator input is needed' -Condition (-not (& $needsInput $dbTarget))
-            $plan = & $planFor $dbTarget $toC
-            $res = & $migrate $dbTarget $toC $plan $null 'target-no-accounts'
-            Assert-True  -Name 'L3. [no accounts] post-chain-only migration succeeds without input, recorded as a database change' -Condition ($res -and $res.Succeeded -and $res.DatabaseChanged) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
-            Assert-Equal -Name 'L3. ... schema signature unchanged (data-only step)' -Expected $tSig -Actual (& $q $dbTarget $schemaSignature)
-            Assert-Equal -Name 'L3. ... then Current' -Expected 'Current' -Actual (& $planFor $dbTarget $toC).Action
+            if ($optNames) {
+                if ($correct) {
+                    $null = & $q $dbTarget "DELETE FROM delta_migrations.applied WHERE name IN ($allNames);"
+                    $plan = & $planFor $dbTarget $toC
+                    $res = & $migrate $dbTarget $toC $plan $correct 'target-correct-input'
+                    Assert-True  -Name 'L3. [correct value, operator-supplied] the optional sweep runs and records itself' -Condition ($res -and $res.Succeeded -and -not (& $optionalUnrecorded $dbTarget)) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+                    Assert-Equal -Name 'L3. ... a rotated (non-default) password is still NOT disabled' -Expected $tRotated -Actual (& $q $dbTarget $rotatedSql)
+                }
+                else { & $skip 'L3. correct former default value: optional sweep applied' 'no -PromptLegacySuperAdminPassword / -LegacySuperAdminPassword value given (Not tested)' }
+            }
+
+            # no password account at all: every step records itself
+            $null = & $q $dbTarget "DELETE FROM public.super_admin_users WHERE email LIKE 'delta-live-%@example.invalid'; DELETE FROM delta_migrations.applied WHERE name IN ($allNames);"
+            if ((& $q $dbTarget "SELECT count(*) FROM public.super_admin_users WHERE password <> '';") -eq '0') {
+                $plan = & $planFor $dbTarget $toC
+                $res = & $migrate $dbTarget $toC $plan $null 'target-no-accounts'
+                Assert-True  -Name 'L3. [no password accounts] post-chain-only migration succeeds; every post-chain row recorded, nothing skipped' -Condition ($res -and $res.Succeeded -and (& $pending $dbTarget) -eq 0 -and -not (& $optionalUnrecorded $dbTarget)) -Detail $(if ($res) { (@($res.Output) | Select-Object -Last 6) -join ' ' })
+            }
         }
         else { & $skip 'L3. database at the target with a pending post-chain step' "-ToArtifact $($toC.PackageVersion) has no post-chain steps" }
     }

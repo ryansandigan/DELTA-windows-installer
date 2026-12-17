@@ -218,23 +218,28 @@ function Initialize-DeltaDatabase {
         $plainPassword = $null
     }
 
-    # Post-chain steps dts_db_schema.sql includes (DELTA 0.3.4 onward: the
-    # legacy super-admin remediation) ran in place during the restore; each
-    # must have recorded itself in delta_migrations.applied. A fresh schema
-    # has no super-admin account, so the remediation needs no operator
-    # input here - it only records itself.
+    # Post-chain steps dts_db_schema.sql includes (official DELTA 0.3.4: the
+    # published-seed remediation and the optional legacy sweep) ran in
+    # place during the restore. Every MANDATORY one must have recorded
+    # itself in delta_migrations.applied. A fresh schema has no super-admin
+    # account, so the optional sweep normally records itself too - but its
+    # row is reported, never required.
     if (@($contract.SeedIncludes).Count -gt 0) {
         $connection = New-DeltaPgConnection -BinDirectory $bin -PostgresHost $PostgresHost -Port $Port -Username $Username -Password $Password
         $postState = Get-DeltaPostChainState -Connection $connection -DatabaseName $DatabaseName -Contract $contract
         if ($postState.Error) {
             Stop-Setup "Post-import validation failed: could not read delta_migrations.applied. $($postState.Error)"
         }
-        $expected = @($contract.PostChainSteps | Where-Object { @($contract.SeedIncludes) -contains $_.File } | ForEach-Object { $_.LedgerName })
+        $included = @($contract.PostChainSteps | Where-Object { @($contract.SeedIncludes) -contains $_.File })
+        $expected = @($included | Where-Object { -not $_.Optional } | ForEach-Object { $_.LedgerName })
         $missing = @($expected | Where-Object { @($postState.Recorded) -notcontains $_ })
         if ($missing.Count -gt 0) {
-            Stop-Setup "Post-import validation failed: the schema includes post-chain step(s) that did not record themselves in delta_migrations.applied: $($missing -join ', ')."
+            Stop-Setup "Post-import validation failed: the schema includes mandatory post-chain step(s) that did not record themselves in delta_migrations.applied: $($missing -join ', ')."
         }
-        Write-Detail "Post-chain steps recorded: $($expected -join ', ')"
+        if ($expected.Count -gt 0) { Write-Detail "Post-chain steps recorded: $($expected -join ', ')" }
+        foreach ($o in @($included | Where-Object { $_.Optional })) {
+            Write-Detail "Optional post-chain step $($o.LedgerName): $(if (@($postState.Recorded) -contains $o.LedgerName) { 'recorded' } else { 'not recorded (not required)' })"
+        }
     }
 
     Write-Host ''
@@ -289,8 +294,8 @@ function Set-DeltaAdministratorPassword {
       correct for both schema generations: up to DELTA 0.3.3,
       dts_db_schema.sql seeded admin@admin.com with a known default
       password, and this replaced it; from 0.3.4 the schema seeds no super
-      admin at all (and its legacy super-admin remediation disables any
-      account still on the former default), so an UPDATE alone would find
+      admin at all (and its remediation disables any account still on a
+      published release seed), so an UPDATE alone would find
       nothing and the account is created here. The id comes from the
       column default (gen_random_uuid()).
 

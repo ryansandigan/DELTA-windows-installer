@@ -2044,8 +2044,8 @@ function Invoke-DeltaAdminPasswordReset {
       Since DELTA 0.3.4 the write is a create-or-update (INSERT ... ON
       CONFLICT (email) DO UPDATE, Get-DeltaAdminAccountUpsertSql - the same
       statement init_db.ps1 uses): the 0.3.4 schema seeds no administrator,
-      and its legacy super-admin remediation leaves an account that still
-      used the former default with an empty password (no password login).
+      and its remediation leaves an account still on a published release
+      seed with an empty password (no password login).
       Resetting the password re-enables such an account; when the account
       does not exist at all, creating it is offered with its own explicit
       yes/no (default No) on top of the confirmation screen above. Nothing
@@ -2594,9 +2594,9 @@ function Show-UpdateCompletionSummary {
 function Show-DeltaDisabledAdminAccountNotice {
     <#
       After an Update that is already complete: if the database has
-      super-admin accounts with password login disabled (DELTA's legacy
-      super-admin remediation blanks the password of accounts that still
-      used the former default), say so - otherwise the operator may find
+      super-admin accounts with password login disabled (DELTA 0.3.4's
+      remediation blanks the password of accounts still on a published
+      release seed), say so - otherwise the operator may find
       they cannot log in - and OFFER the existing "Reset administrator
       password" flow. Default is No; nothing is reset, recreated or
       re-enabled without an explicit yes, and the reset flow then asks for
@@ -2612,9 +2612,9 @@ function Show-DeltaDisabledAdminAccountNotice {
     Write-Host "$($accounts.Count) super-admin account(s) can no longer log in with a password:" -ForegroundColor Yellow
     foreach ($a in $accounts) { Write-Detail $a }
     Write-Host ''
-    Write-Host 'This DELTA release disables password login for accounts that still used the'
-    Write-Host 'former default super-admin password. The update did not reset or re-enable'
-    Write-Host 'any account.'
+    Write-Host 'This DELTA release disables password login for super-admin accounts whose'
+    Write-Host 'password was never changed from a published default. The update did not'
+    Write-Host 'reset or re-enable any account.'
 
     $reset = Read-DeltaYesNoConfirmation -Body {
         Write-Host "Set a new password for the DELTA administrator account ($($Script:DeltaAdminAccountEmail)) now?"
@@ -5011,14 +5011,22 @@ function Invoke-DeltaDatabaseUpgrade {
         if ($willMigrate) {
             $changed = (-not $afterState.Reachable) -or ($afterState.Version -ne $Script:DeltaDatabasePlan.FromVersion)
             # A post-chain step changes data, not the version: the database
-            # changed if any step that was pending is now recorded (or the
-            # ledger can no longer be read, which is not "unchanged").
-            $pendingNames = @(@($Script:DeltaDatabasePlan.PostChainSteps) | ForEach-Object { $_.LedgerName } | Where-Object { $_ })
-            if (-not $changed -and $pendingNames.Count -gt 0) {
+            # changed if any post-chain ledger row (mandatory or optional)
+            # is recorded now that was not before this run (or the ledger
+            # can no longer be read, which is not "unchanged").
+            $recordedBefore = @()
+            if (Test-Path -LiteralPath 'variable:Script:DeltaPostChainRecordedBefore') { $recordedBefore = @($Script:DeltaPostChainRecordedBefore) }
+            $newlyRecorded = @()
+            if (@($Script:DeltaArtifactContract.PostChainSteps).Count -gt 0) {
                 $postAfter = Get-DeltaPostChainState -Connection $connection -DatabaseName $DatabaseName -Contract $Script:DeltaArtifactContract
-                $changed = [bool]$postAfter.Error -or @($pendingNames | Where-Object { @($postAfter.Recorded) -contains $_ }).Count -gt 0
+                if ($postAfter.Error) { $changed = $true }
+                else {
+                    $newlyRecorded = @(@($postAfter.Recorded) | Where-Object { $recordedBefore -notcontains $_ })
+                    if ($newlyRecorded.Count -gt 0) { $changed = $true }
+                }
             }
             $Script:DeltaDeploymentState.DatabaseChanged = $changed
+            $Script:DeltaDeploymentState.PostChainApplied = $newlyRecorded
         }
     }
 
@@ -5026,9 +5034,9 @@ function Invoke-DeltaDatabaseUpgrade {
         Stop-Setup "Database migration check failed (upgrade_database.ps1 exited with code $upgradeExitCode). See its output above for details. Setup is stopping before runtime activation and registry registration."
     }
 
-    # Read-only: super-admin accounts left without password login (DELTA's
-    # legacy super-admin remediation disables accounts still on the former
-    # default). Only reported and offered for recovery, with the operator's
+    # Read-only: super-admin accounts left without password login (DELTA
+    # 0.3.4's remediation disables accounts still on a published release
+    # seed). Only reported and offered for recovery, with the operator's
     # explicit consent, after the update is verified and active
     # (Show-DeltaDisabledAdminAccountNotice) - never changed here.
     $Script:DeltaDisabledSuperAdminAccounts = @()
@@ -6459,6 +6467,7 @@ function New-DeltaDeploymentState {
         FilesReplaced           = $false
         DatabaseMutationStarted = $false
         DatabaseChanged         = $false
+        PostChainApplied        = @()      # post-chain ledger rows this run committed (e.g. disable_published_super_admin_seeds)
         DatabaseCreated         = $false
         DatabaseVersionAfter    = $null
         Activated               = $false
@@ -6659,10 +6668,11 @@ function Resolve-DeltaDatabasePlan {
         $decision = if ($Script:PostgresReuseMode) { 'Upgrade' } else { Read-DeltaExistingDatabaseChoice -DatabaseName $databaseName }
     }
 
-    # Post-chain steps (DELTA 0.3.4 onward): which the database has not
-    # recorded yet, and whether they will need operator input. A database
-    # at the target with a pending step is planned as a post-chain-only
-    # Migrate, so it gets the same verified backup as any migration.
+    # Post-chain steps (DELTA 0.3.4 onward): which MANDATORY steps the
+    # database has not recorded yet. A database at the target with one
+    # pending is planned as a post-chain-only Migrate, so it gets the same
+    # verified backup as any migration. An optional step's missing row
+    # alone (official 0.3.4's skipped sweep) leaves it Current.
     $postState = $null
     if ($state.Exists -and $state.Initialized) {
         $postState = Get-DeltaPostChainState -Connection $connection -DatabaseName $databaseName -Contract $contract
@@ -6725,6 +6735,10 @@ No DELTA application files or data were changed.
     $Script:DeltaDatabaseName     = $databaseName
     $Script:DeltaDatabaseDecision = $decision
     $Script:DeltaDatabasePlan     = $plan
+    # The ledger before this run: Invoke-DeltaDatabaseUpgrade compares it
+    # afterwards to tell whether a post-chain step (mandatory or optional)
+    # committed a change.
+    $Script:DeltaPostChainRecordedBefore = if ($postState) { @($postState.Recorded) } else { @() }
     if ($Script:DeltaDeploymentState) {
         $Script:DeltaDeploymentState.DatabaseName          = $databaseName
         $Script:DeltaDeploymentState.DatabaseVersionBefore = $state.Version
@@ -6743,15 +6757,11 @@ No DELTA application files or data were changed.
     }
     if ($plan.Action -eq 'Migrate') {
         foreach ($step in @($plan.PostChainSteps)) {
-            Write-Detail "  post-chain: $($step.File) (not yet recorded)"
+            Write-Detail "  post-chain: $($step.File) (mandatory, not yet recorded)"
         }
-        if ($postState -and @($postState.RequiredSettings) -contains $Script:DeltaLegacySuperAdminPasswordSetting) {
-            Write-Host ''
-            Write-Host 'During the database migration you will be asked for the former default' -ForegroundColor Yellow
-            Write-Host 'super-admin password from your authorized release records (see the DELTA' -ForegroundColor Yellow
-            Write-Host 'installation guide). Have it ready. Leaving it empty cancels the update' -ForegroundColor Yellow
-            Write-Host 'with the database unchanged.' -ForegroundColor Yellow
-        }
+    }
+    if ($postState -and @($postState.OptionalUnrecorded).Count -gt 0) {
+        Write-Detail "Optional post-chain step(s) not recorded (not required, no input is asked for): $((@($postState.OptionalUnrecorded) | ForEach-Object { $_.LedgerName }) -join ', ')"
     }
 
     New-DeltaDeploymentBackup -Connection $connection
@@ -7078,8 +7088,12 @@ function Confirm-DeltaDeploymentActivated {
     Write-Success '    Deployment verified and active.'
     Write-Detail "Runtime : $($deployed.PackageVersion) at $($Script:DeltaRuntimeRoot)"
     Write-Detail "Schema  : $($db.Version) (database $($Script:DeltaDatabaseName))"
-    if (@($Script:DeltaArtifactContract.PostChainSteps).Count -gt 0) {
-        Write-Detail "Ledger  : $((@($Script:DeltaArtifactContract.PostChainSteps) | ForEach-Object { $_.LedgerName }) -join ', ') recorded"
+    $mandatory = @(Get-DeltaMandatoryPostChainSteps -Contract $Script:DeltaArtifactContract)
+    if ($mandatory.Count -gt 0) {
+        Write-Detail "Ledger  : $(($mandatory | ForEach-Object { $_.LedgerName }) -join ', ') recorded"
+    }
+    if (@($post.OptionalUnrecorded).Count -gt 0) {
+        Write-Detail "Optional: $((@($post.OptionalUnrecorded) | ForEach-Object { $_.LedgerName }) -join ', ') not applied (not required)"
     }
     if (Test-DeltaServiceInstalled) { Write-Detail "Service : $($Script:DeltaServiceName) running" }
     Write-Detail 'HTTP    : responding'
@@ -7118,12 +7132,18 @@ function Get-DeltaRecoveryGuidance {
         $lines += 'Option A (recommended) - fix forward: resolve the cause shown above, then re-run setup.ps1 and choose Update DELTA. It finds the database already at the new schema and finishes the deployment.'
         $lines += ''
         $lines += 'Option B - full rollback, database AND files together:'
+        $applied = @()
+        try { $applied = @($State.PostChainApplied | Where-Object { $_ }) } catch { $applied = @() }   # StrictMode: absent on older state shapes
+        if ($applied.Count -gt 0) {
+            $lines += "  SECURITY NOTE: this run also applied $($applied -join ', '). Restoring the database backup UNDOES that: super-admin accounts it disabled (for example, passwords still at a published release seed) can log in again, and an older DELTA version may not refuse the former default password at sign-in. Prefer Option A; after a rollback, set new super-admin passwords before exposing DELTA again."
+        }
         $lines += Get-DeltaFullRollbackCommands -State $State -AppRoot $AppRoot -ServiceInstalled $ServiceInstalled `
             -BinDirectory $BinDirectory -PostgresHost $PostgresHost -Port $Port -Username $Username
     }
     else {
         if ($State.DatabaseMutationStarted) {
             $lines += "The database migration failed and was ROLLED BACK: '$($State.DatabaseName)' is verified unchanged at schema $($State.DatabaseVersionBefore)."
+            $lines += 'That includes the new version''s super-admin remediations: none of them was applied, so the previous version runs with its accounts exactly as before this run.'
         }
         elseif ($State.DatabaseCreated) {
             $lines += "A NEW database '$($State.DatabaseName)' was created by this run. It holds no previous data; re-running setup.ps1 will offer to upgrade, recreate or keep it."

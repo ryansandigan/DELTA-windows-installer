@@ -63,9 +63,9 @@ Platform-specific invocation (prompts, exact command syntax) is documented in [0
 | 0.2.3 | 0.3.0 | `upgrade_from_0.2.3_to_0.3.0.sql` *(0.3.1 artifact onward)* |
 | 0.3.0 | 0.3.1 | `upgrade_from_0.3.0_to_0.3.1.sql` *(0.3.1 artifact onward)* |
 | 0.3.1 | 0.3.3 | `upgrade_from_0.3.1_to_0.3.3.sql` *(0.3.3 artifact)* |
-| 0.3.3 | 0.3.4 | `upgrade_from_0.3.3_to_0.3.4.sql` *(0.3.4 artifact; checked against a pre-release build)* |
+| 0.3.3 | 0.3.4 | `upgrade_from_0.3.3_to_0.3.4.sql` *(0.3.4 artifact; checked against the official v0.3.4 release asset)* |
 
-After the last block, the 0.3.4 artifact's `upgrade_database.sql` has one **unconditional** line, outside any `\if`: `\ir 20261209120000_disable_legacy_super_admin_password.sql`. psql runs it on every upgrade, whatever version the chain started from. This is a **post-chain step** (below).
+After the last block, the official 0.3.4 artifact's `upgrade_database.sql` has two **unconditional** lines, outside any `\if`: `\ir 20261209120000_disable_legacy_super_admin_password.sql` and `\ir 20261216030000_disable_published_super_admin_seeds.sql`. psql runs them on every upgrade, whatever version the chain started from. These are **post-chain steps** (below). `dts_db_schema.sql` includes both, so a fresh database runs them too.
 
 This table describes the official artifacts up to 0.3.3 (checked against the published GitHub release assets). The installer does not rely on it: since v1.0.14 it reads the chain from whichever artifact it deploys (below).
 
@@ -82,41 +82,57 @@ Since v1.0.14 the gate is **derived from the artifact being deployed** (`lib\Del
 
 - **Target schema** = the `version_no` of the single `INSERT INTO public.dts_system_info` in that artifact's `dts_db_schema.sql`. The column is located by name from the `CREATE TABLE` (0.2.3 puts it fourth, 0.3.x second). `package.json`'s version is reported but never used as the schema version.
 - **Migration path** = the artifact's own `upgrade_database.sql`, parsed against the strict grammar it uses (`SELECT (version_no='X') ... \gset` / `\if` / `\ir <step>` / `\endif`, plus `\echo`, `\encoding`, `SHOW client_encoding`, comments). Each step's destination is read from the step file's own `SET version_no = 'Y'`. The path for a database is simulated exactly as psql runs the file, top to bottom.
-- **Post-chain steps** = unconditional `\ir <file>.sql` lines **after the last chain block**, outside any `\if` (first used by DELTA 0.3.4). The contract accepts one only if: it comes after the last chain block (never before, between, or inside one, and never between a version `SELECT` and its `\if`); its name is a plain file name inside `dts_database` (no `..`, no path separator) and the file exists; the file contains no psql meta-command, never sets `version_no` and never writes `dts_system_info`; it is **ledger-guarded**: it checks `delta_migrations.applied` for its own name before acting and records exactly one name there (`INSERT INTO delta_migrations.applied (name) VALUES ('<name>')`), which is how the installer tells whether a database has it; and any custom session setting it reads (`current_setting('x.y')`) is one the installer knows how to ask the operator for (today only `delta.legacy_super_admin_password`). Every `\ir` in `dts_db_schema.sql` must name a declared post-chain step. Post-chain files are part of the contract **fingerprint**, so a deployed copy that differs from the verified staged one is refused like any step file.
+- **Post-chain steps** = unconditional `\ir <file>.sql` lines **after the last chain block**, outside any `\if` (first used by DELTA 0.3.4). The contract accepts one only if: it comes after the last chain block (never before, between, or inside one, and never between a version `SELECT` and its `\if`); its name is a plain file name inside `dts_database` (no `..`, no path separator) and the file exists; the file contains no psql meta-command, never sets `version_no` and never writes `dts_system_info`; it is **ledger-guarded**: it checks `delta_migrations.applied` for its own name before acting and records exactly one name there (`INSERT INTO delta_migrations.applied (name) VALUES ('<name>')`), which is how the installer tells whether a database has it; and any custom session setting it reads (`current_setting('x.y')`) is one the installer knows of (today only `delta.legacy_super_admin_password`). A step that reads such a setting is **optional**; one that reads none is **mandatory** (see [Post-chain steps](#post-chain-steps-mandatory-and-optional-delta-034)). Every `\ir` in `dts_db_schema.sql` must name a declared post-chain step. Post-chain files are part of the contract **fingerprint**, so a deployed copy that differs from the verified staged one is refused like any step file.
 - **Fail closed.** The contract is invalid, and nothing is deployed or migrated, if any of these hold: a line outside the grammar; a step file that is missing, outside `dts_database`, sets no version or several, or contains psql meta-commands; a step that goes backwards; two blocks for one version; a version `SELECT` never followed by its `\if`; a post-chain include or file that breaks any rule above; a seed that is missing, repeated, `COPY`-format, or not a version, or that includes anything but a declared post-chain step; or any starting version whose chain does not end on the seed.
 
 The decision for a database (`Resolve-DeltaSchemaMigrationPlan`, given the database's post-chain ledger from `Get-DeltaPostChainState`):
 
 | Database | Action |
 |---|---|
-| does not exist | **Initialize** from `dts_db_schema.sql`; `init_db.ps1` verifies it landed on the target, with the post-chain steps the schema includes recorded |
-| at the target schema, every post-chain step recorded | **Current** - nothing runs |
-| at the target schema, a post-chain step **not** recorded | **Migrate**, post-chain only (`PostChainOnly`): no chain block fires, the post-chain steps run, with the same verified backup, single transaction and verification as any migration. Keep is refused until it has run. |
+| does not exist | **Initialize** from `dts_db_schema.sql`; `init_db.ps1` verifies it landed on the target, with the mandatory post-chain steps the schema includes recorded |
+| at the target schema, every **mandatory** post-chain step recorded (an optional step's row may be absent) | **Current** - nothing runs |
+| at the target schema, a **mandatory** post-chain step **not** recorded | **Migrate**, post-chain only (`PostChainOnly`): no chain block fires, the post-chain steps run, with the same verified backup, single transaction and verification as any migration. Keep is refused until it has run. |
 | a version the chain carries to the target | **Migrate** |
 | newer than the target | **Blocked** - never downgrade a schema, never run older code on a newer one |
 | a version with no block | **Blocked** (unknown) |
 | chain starts but stops short | **Blocked** (broken chain) |
 | no `dts_system_info`, or not exactly one readable row | **Blocked** |
 
-**Migration is one transaction.** `Invoke-DeltaSchemaMigration` runs the artifact's own `upgrade_database.sql`, followed by a generated verification script, with `psql --single-transaction` and `ON_ERROR_STOP=on`. The verification script raises an exception unless `dts_system_info` holds exactly one row at the target **and** every post-chain step's name is recorded in `delta_migrations.applied`. So either the database lands on the target with every post-chain step recorded, or the whole run, every included step, is rolled back. After the run the installer re-reads both the version and the ledger, and reports success only if both match.
+**Migration is one transaction.** `Invoke-DeltaSchemaMigration` runs the artifact's own `upgrade_database.sql`, followed by a generated verification script, with `psql --single-transaction` and `ON_ERROR_STOP=on`. The verification script raises an exception unless `dts_system_info` holds exactly one row at the target **and** every **mandatory** post-chain step's name is recorded in `delta_migrations.applied`. So either the database lands on the target with every mandatory step recorded, or the whole run, every included step, is rolled back. After the run the installer re-reads both the version and the ledger, and reports success only if both match. Any step that raises (for example an optional step that refuses instead of skipping) fails the same single transaction: nothing is committed.
 
-### Post-chain steps and operator input (DELTA 0.3.4)
+### Post-chain steps: mandatory and optional (DELTA 0.3.4)
 
-The 0.3.4 post-chain step `20261209120000_disable_legacy_super_admin_password.sql` disables password login for super-admin accounts still using the former default password. When it has not run yet and **any** `public.super_admin_users` row has a non-empty password, it requires the former default password as the session setting `delta.legacy_super_admin_password`. It checks that value against a fixed verifier **before** changing anything, and raises otherwise. Note that an installer-created install whose admin password was already changed still needs the value: its account is simply not matched, so nothing is blanked.
+Official DELTA 0.3.4 ([release v0.3.4](https://github.com/PreventionWeb/delta/releases/tag/v0.3.4)) ships two post-chain steps. The installer classifies each from the file itself: a step that reads an operator session setting is **optional**, one that reads none is **mandatory**.
 
-| Situation | What the installer does |
-|---|---|
-| Before migrating, the ledger has no row for the step and a password account exists (`Get-DeltaPostChainState`) | `setup.ps1` warns at the plan stage; `upgrade_database.ps1` asks for the value with `Read-Host -AsSecureString`, explaining that it is the former default super-admin password from the operator's authorized release records (DELTA installation guide). |
-| The step raises *requires operator input* (for example, a case the pre-check could not see) | Mapped to a plain message; the run was rolled back, the database is unchanged, the operator is asked and the run is retried. |
-| The step raises *Incorrect former default super-admin password* | "Not the former default super-admin password; rolled back; unchanged". Asked again: 3 attempts in total, then setup stops with the database unchanged (and the previous files restored automatically, as for any rolled-back migration). |
-| Empty input | Cancel: nothing is run, the database is unchanged. |
-| Nobody can be asked (`-NonInteractive`, a service or scheduled task) | Stops before migrating, database unchanged. A remote session (PowerShell Direct / WinRM) does prompt: the masked prompt appears on the caller's console. **There is no unattended way to supply the value**: setup has no parameters, and no value is ever read from a file, an argument or the environment. |
+| Step (ledger name) | Kind | What it does |
+|---|---|---|
+| `20261216030000_disable_published_super_admin_seeds.sql` (`disable_published_super_admin_seeds`) | **mandatory** | Disables (empty password) every super-admin password that is still byte-for-byte a published release seed (it compares SHA-256 fingerprints of the published bcrypt strings). A rotated password always differs, so it is never touched. Needs no input. Records its row. |
+| `20261209120000_disable_legacy_super_admin_password.sql` (`disable_legacy_super_admin_password`) | **optional** | A sweep for independently salted copies of the former default password. It needs that password (`delta.legacy_super_admin_password`). Without it, and when password accounts exist, it raises `NOTICE: Optional super-admin password sweep skipped: no former default supplied.` and returns **without** recording its row. With no password account at all (a fresh database), it records its row. An **incorrect** supplied value still raises and rolls back the whole run. |
 
-**How the value travels.** Only to the one `psql` process that runs the migration, as `PGOPTIONS="-c delta.legacy_super_admin_password=<value>"`. `Invoke-DeltaPgCommand` sets it exactly the way it sets `PGPASSWORD`: escaped as libpq requires (every backslash doubled, every whitespace character backslash-escaped), appended to any `PGOPTIONS` the operator already had, and restored or removed in a `finally` block on success, a non-zero exit and an exception alike. It is never on a command line, in a file, in a log or on the console, and any captured client output containing it (plain or escaped) is redacted. The value should be ASCII: `PGOPTIONS` passes through the process environment, where non-ASCII characters may not survive the Windows code-page conversion.
+What the installer does:
+
+- **It never asks for, stores or passes the former default password.** Upgrades are unattended: setup has no prompt for it, and `upgrade_database.ps1` passes no session setting. The optional sweep therefore skips on any database that has a password account. That is expected: published seeds are disabled by the mandatory step, and DELTA 0.3.4 refuses the former default at sign-in.
+- **Only mandatory rows decide anything.** An optional row that is missing is reported ("not required"). It is never an incomplete upgrade, never triggers a post-chain-only migration or a backup, and never blocks activation. A database at 0.3.4 with the seed-remediation row missing *is* migrated (post-chain only, backed up).
+- **Fail closed.** A step that raises for any reason rolls the whole transaction back. An artifact whose optional step *refuses* without input (the December pre-release form, *requires operator input*) is reported as one this installer cannot apply unattended, with the database unchanged.
+- The skip NOTICE and the list of skipped optional steps are shown after a successful migration.
+
+**How a value would travel** (test suite only). `Invoke-DeltaSchemaMigration -SessionSettings` hands a setting to the one `psql` process that runs the migration, as `PGOPTIONS="-c <setting>=<value>"`. `Invoke-DeltaPgCommand` sets it exactly the way it sets `PGPASSWORD`: escaped as libpq requires, appended to any existing `PGOPTIONS`, and restored or removed in a `finally` block. It is never on a command line, in a file, in a log or on the console, and captured client output containing it is redacted. No installer flow uses it.
 
 **Backups.** `setup.ps1` takes and verifies a `pg_dump` backup before every migration, a post-chain-only one included. A **standalone** `upgrade_database.ps1` run (Mode 2) still does not take its own backup: it asks the operator to confirm that one exists, exactly as in v1.0.14. Take and verify one before running it.
 
-**Live testing.** `tools\test-delta-database-migration.ps1 -LiveDatabase` (disposable machines only, scratch databases named by `-ScratchPrefix`) exercises all of the above against a real PostgreSQL: no input, wrong input, retry, a database at the target with the ledger row missing, re-run idempotence and the administrator statement, each migration attempt behind a verified backup. The correct former default value is accepted only interactively, as a masked prompt (`-PromptLegacySuperAdminPassword`) or a SecureString from an interactive caller (`-LegacySuperAdminPassword`). Without it, those cases are reported as skipped, never as passed.
+**Rolling back after a committed migration** restores the pre-upgrade database, which **re-enables** any account the seed remediation disabled, under an older DELTA that may not refuse the former default at sign-in. The recovery guidance says so whenever the run committed a post-chain step, and recommends fixing forward; after a rollback, set new super-admin passwords before exposing DELTA again.
+
+**Live testing.** `tools\test-delta-database-migration.ps1 -LiveDatabase` (disposable machines only, scratch databases named by `-ScratchPrefix`) proves all of the above against a real PostgreSQL. It covers:
+
+- an unattended upgrade from the From artifact's schema: the sweep skipped and unrecorded, the published-seed account disabled, a rotated password preserved;
+- an incorrect value, a fixed test fixture and never a guess, rolled back;
+- Current with only the optional row absent;
+- the mandatory row missing (post-chain-only);
+- no password accounts;
+- re-run idempotence;
+- the administrator statement.
+
+Each migration attempt runs behind a verified backup. The correct former default value is accepted only interactively (`-PromptLegacySuperAdminPassword`, or `-LegacySuperAdminPassword` from an interactive caller). Without it, that case is reported as skipped (Not tested), never as passed.
 
 **After the upgrade**, accounts with an empty password (password login disabled) are listed. The upgrade never resets, recreates or re-enables an account. `setup.ps1` offers, after an update has completed and been verified, to run the existing *Reset administrator password* flow; the default is No, and the flow keeps its own confirmation.
 
@@ -133,7 +149,7 @@ RETURNING email;
 
 The email stays the fixed `admin@admin.com`. The password reaches psql via `\getenv` from an environment variable set for that one process, never inline. At a fresh install, `init_db.ps1` asks how to set it: **1. Generate a secure password (recommended, the default on Enter)**, which is the same CSPRNG generator and 20-character length as the reset flow, shown once after the account is stored; or **2. Enter a password** (typed twice, never echoed). With a 0.3.3 schema the row exists and only its password changes; with a 0.3.4 schema it is created. The reset flow, when the account does not exist, **offers** to create it (explicit yes, default No) instead of stopping.
 
-PostgreSQL DDL is transactional. None of the official step files (0.2.3 through 0.3.3), nor the 0.3.4 pre-release step and post-chain files, uses a statement that cannot run inside a transaction block. They were checked for: VACUUM, CONCURRENTLY, ALTER TYPE ... ADD VALUE, explicit BEGIN/COMMIT, and psql meta-commands. A future artifact that needs one would fail and roll back, not half-apply.
+PostgreSQL DDL is transactional. None of the official step files (0.2.3 through 0.3.4), nor the 0.3.4 post-chain files, uses a statement that cannot run inside a transaction block. They were checked for: VACUUM, CONCURRENTLY, ALTER TYPE ... ADD VALUE, explicit BEGIN/COMMIT, and psql meta-commands. A future artifact that needs one would fail and roll back, not half-apply.
 
 Before running anything, `upgrade_database.ps1` still tells apart a database that does not exist from one that was never initialized. Both point at `init_db.ps1`, as before.
 **Operational notes, true on both platforms:**

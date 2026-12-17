@@ -79,25 +79,42 @@
         That name is how the installer knows whether the step has already
         been applied to a database;
       - any custom session setting it reads (current_setting('x.y')) is one
-        this installer knows how to obtain from the operator
-        ($Script:DeltaOperatorSessionSettings).
+        this installer knows of ($Script:DeltaOperatorSessionSettings).
     dts_db_schema.sql may include post-chain steps the same way (a fresh
     database is then created with them applied); any \ir in it must name a
     declared post-chain step. Post-chain files are part of the fingerprint.
 
-    A database already at the target schema whose post-chain ledger rows
-    are not all recorded is planned as a Migrate with no chain steps
-    (PostChainOnly), with the same backup, transaction and verification as
-    any migration. The verification script proves BOTH the final
-    version_no and that every post-chain ledger row is recorded, so a
-    failed or refused post-chain step rolls the whole run back.
+    MANDATORY and OPTIONAL post-chain steps (official DELTA 0.3.4). A step
+    that reads no operator setting is MANDATORY: it needs nothing from
+    anyone, so it must have run - its ledger row is required. A step that
+    reads an operator setting is OPTIONAL: the installer never collects
+    that input (unattended upgrades), and the step is expected to skip
+    itself WITHOUT recording its ledger row when the input is absent.
+    Official 0.3.4 has one of each:
+      - 20261216030000_disable_published_super_admin_seeds.sql (mandatory,
+        ledger disable_published_super_admin_seeds): disables super-admin
+        passwords still exactly as a published release seeded them;
+      - 20261209120000_disable_legacy_super_admin_password.sql (optional,
+        ledger disable_legacy_super_admin_password): the sweep for
+        independently salted copies of the former default; without the
+        former default it raises a NOTICE and returns unrecorded (or records
+        itself when no account has a password at all).
+    Only MANDATORY ledger rows decide anything: a database at the target
+    with a mandatory row missing is planned as a Migrate with no chain
+    steps (PostChainOnly), with the same backup, transaction and
+    verification as any migration; an optional row missing alone is NOT
+    an incomplete upgrade and never triggers a migration. The verification
+    script proves the final version_no AND every mandatory ledger row, so a
+    failed mandatory step rolls the whole run back. An optional step that
+    refuses instead of skipping (e.g. an artifact whose step demands the
+    input) also fails the single transaction - fail closed, nothing is
+    committed - and is reported as such.
 
-    Operator input for a post-chain step (the former default super-admin
-    password) is passed to that one psql process only, as
-    PGOPTIONS "-c <setting>=<value>", set and removed by
+    Session settings for a step (only ever supplied by the test suite; the
+    installer's own flows supply none) are passed to that one psql process
+    only, as PGOPTIONS "-c <setting>=<value>", set and removed by
     Invoke-DeltaPgCommand exactly like PGPASSWORD, and redacted from any
-    captured output. It is never written to a file, a command line or a
-    log.
+    captured output. Never written to a file, a command line or a log.
 
     Every PostgreSQL client call goes through Invoke-DeltaPgCommand, so the
     test suite (tools\test-delta-database-migration.ps1) can replace that
@@ -114,18 +131,19 @@ $Script:DeltaSchemaVersionPattern        = '^\d+(\.\d+){1,3}$'
 $Script:DeltaPlainSqlFilePattern         = '^[A-Za-z0-9_.\-]+\.sql$'
 $Script:DeltaLedgerNamePattern           = '^[A-Za-z0-9_]+$'
 
-# Custom session settings a post-chain step may read, and what the
-# installer asks the operator for. Anything else a post-chain step reads
-# with current_setting('x.y') makes the contract invalid: the installer
-# could not supply it, so the step would fail on every run.
+# Custom session settings a post-chain step may read. A step reading one
+# is OPTIONAL (see the header): the installer never supplies it. Anything
+# else a post-chain step reads with current_setting('x.y') makes the
+# contract invalid - an unknown input dependency.
 $Script:DeltaLegacySuperAdminPasswordSetting = 'delta.legacy_super_admin_password'
 $Script:DeltaOperatorSessionSettings = @{
     'delta.legacy_super_admin_password' = 'LegacySuperAdminPassword'
 }
 
-# The exact messages DELTA's legacy super-admin remediation raises. They are
-# mapped to operator wording; both are raised before the step changes
-# anything, and the run is one transaction, so the database is unchanged.
+# Messages DELTA's legacy super-admin sweep can raise. "requires operator
+# input" is the pre-release (mandatory-input) form; official 0.3.4 skips
+# instead. Both refusals happen before the step changes anything, and the
+# run is one transaction, so the database is unchanged.
 $Script:DeltaRemediationInputRequiredPattern  = 'Legacy super-admin password check requires operator input'
 $Script:DeltaRemediationInputIncorrectPattern = 'Incorrect former default super-admin password'
 
@@ -584,13 +602,16 @@ function Get-DeltaArtifactSchemaContract {
                 else { $seenLedger[$facts.LedgerName] = $p.File }
             }
         }
+        $settings = $(if ($facts) { @($facts.Settings) } else { @() })
         $postSteps += [pscustomobject]@{
             Order      = $p.Order
             File       = $p.File
             Path       = $postPath
             Line       = $p.Line
             LedgerName = $(if ($facts) { $facts.LedgerName } else { $null })
-            Settings   = $(if ($facts) { @($facts.Settings) } else { @() })
+            Settings   = $settings
+            # Reads operator input the installer never supplies -> optional.
+            Optional   = (@($settings).Count -gt 0)
         }
     }
     $contract.PostChainSteps = $postSteps
@@ -642,6 +663,18 @@ function Format-DeltaSchemaContractErrors {
     return (($Contract.Errors | ForEach-Object { "  - $_" }) -join "`n")
 }
 
+function Get-DeltaMandatoryPostChainSteps {
+    <# The contract's post-chain steps whose ledger row is required (see the header). #>
+    param([Parameter(Mandatory)]$Contract)
+    return @(@($Contract.PostChainSteps) | Where-Object { $_ -and -not $_.Optional })
+}
+
+function Get-DeltaOptionalPostChainSteps {
+    <# The contract's post-chain steps that may legitimately stay unrecorded. #>
+    param([Parameter(Mandatory)]$Contract)
+    return @(@($Contract.PostChainSteps) | Where-Object { $_ -and $_.Optional })
+}
+
 # ---------------------------------------------------------------------------
 # Planning
 # ---------------------------------------------------------------------------
@@ -663,8 +696,10 @@ function Resolve-DeltaSchemaMigrationPlan {
         Blocked     nothing may be deployed against this database (Reason)
 
       $PendingPostChainSteps is the caller's reading of the database's
-      ledger (Get-DeltaPostChainState .Pending). Callers that pass nothing
-      get the v1.0.14 decision: Current means nothing to run.
+      ledger (Get-DeltaPostChainState .Pending: MANDATORY steps not yet
+      recorded - an optional step missing its row never makes a database
+      at the target anything but Current). Callers that pass nothing get
+      the v1.0.14 decision: Current means nothing to run.
 
       Reason (Blocked)
         InvalidContract  the artifact's own contract failed validation
@@ -684,7 +719,9 @@ function Resolve-DeltaSchemaMigrationPlan {
     )
 
     $target = $Contract.TargetSchemaVersion
-    $pendingPost = @($PendingPostChainSteps | Where-Object { $_ })
+    # Defence in depth: an optional step never drives a migration, even if a
+    # caller hands one over.
+    $pendingPost = @($PendingPostChainSteps | Where-Object { $_ -and -not ($_.PSObject.Properties['Optional'] -and $_.Optional) })
     $plan = [ordered]@{
         Action         = $null
         Reason         = $null
@@ -940,17 +977,14 @@ function Get-DeltaDatabaseSchemaState {
 function Get-DeltaPostChainState {
     <#
       Read-only. Which of the contract's post-chain steps this database has
-      already recorded in delta_migrations.applied, which are pending, and
-      which operator-supplied session settings the pending ones will need.
+      already recorded in delta_migrations.applied.
 
-      The legacy super-admin password is needed when its step is pending
-      AND at least one public.super_admin_users row has a non-empty
-      password - exactly the condition under which DELTA's remediation
-      refuses to run without it. (An installer-created install whose admin
-      password was already changed still needs it: the step checks the
-      value before it looks at any account.)
-
-      Returns @{ LedgerExists; Recorded; Pending; RequiredSettings; Error }.
+      Returns @{ LedgerExists; Recorded; Pending; OptionalUnrecorded; Error }.
+        Pending             MANDATORY steps not recorded - the only thing
+                            that makes a database at the target need a run
+        OptionalUnrecorded  OPTIONAL steps not recorded - informational
+                            only; never "incomplete", never a reason to
+                            migrate or to refuse activation
       A contract with no post-chain steps runs no query.
     #>
     param(
@@ -959,7 +993,7 @@ function Get-DeltaPostChainState {
         [Parameter(Mandatory)]$Contract
     )
 
-    $result = [ordered]@{ LedgerExists = $false; Recorded = @(); Pending = @(); RequiredSettings = @(); Error = $null }
+    $result = [ordered]@{ LedgerExists = $false; Recorded = @(); Pending = @(); OptionalUnrecorded = @(); Error = $null }
     $steps = @($Contract.PostChainSteps)
     if ($steps.Count -eq 0) { return [pscustomobject]$result }
     $fail = { param($r) $result.Error = ($r.Output -join "`n").Trim(); return [pscustomobject]$result }
@@ -972,27 +1006,17 @@ function Get-DeltaPostChainState {
         if ($r.ExitCode -ne 0) { return (& $fail $r) }
         $result.Recorded = @($r.Output | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     }
-    $result.Pending = @($steps | Where-Object { $result.Recorded -notcontains $_.LedgerName })
-
-    $needed = @()
-    if (@($result.Pending | Where-Object { @($_.Settings) -contains $Script:DeltaLegacySuperAdminPasswordSetting }).Count -gt 0) {
-        $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT (to_regclass('public.super_admin_users') IS NOT NULL);"
-        if ($r.ExitCode -ne 0) { return (& $fail $r) }
-        if ((($r.Output -join '').Trim()) -eq 't') {
-            $r = Invoke-DeltaPsqlQuery -Connection $Connection -DatabaseName $DatabaseName -Sql "SELECT EXISTS (SELECT 1 FROM public.super_admin_users WHERE password <> '');"
-            if ($r.ExitCode -ne 0) { return (& $fail $r) }
-            if ((($r.Output -join '').Trim()) -eq 't') { $needed += $Script:DeltaLegacySuperAdminPasswordSetting }
-        }
-    }
-    $result.RequiredSettings = $needed
+    $result.Pending            = @(Get-DeltaMandatoryPostChainSteps -Contract $Contract | Where-Object { $result.Recorded -notcontains $_.LedgerName })
+    $result.OptionalUnrecorded = @(Get-DeltaOptionalPostChainSteps -Contract $Contract | Where-Object { $result.Recorded -notcontains $_.LedgerName })
     return [pscustomobject]$result
 }
 
 function Get-DeltaDisabledSuperAdminAccounts {
     <#
       Read-only. The super-admin accounts whose password is empty - i.e.
-      password login disabled, as DELTA's legacy super-admin remediation
-      leaves an account that still used the former default password.
+      password login disabled, as DELTA 0.3.4's remediations leave an
+      account whose password was still a published release seed (or, with
+      the optional sweep, the former default).
       Reported to the operator after an upgrade; never changed here.
       Returns @{ Accounts; Error }.
     #>
@@ -1017,7 +1041,8 @@ function New-DeltaMigrationVerificationScript {
       The last file of the migration transaction. Raises - and so rolls the
       whole transaction back - unless dts_system_info holds exactly one row
       at $TargetVersion AND every name in $RequiredLedgerNames (the
-      contract's post-chain steps) is recorded in delta_migrations.applied.
+      contract's MANDATORY post-chain steps) is recorded in
+      delta_migrations.applied.
       Both inputs have already passed strict patterns (schema version,
       plain ledger name), so embedding them is safe; anything else is
       refused here too.
@@ -1078,19 +1103,23 @@ function Invoke-DeltaSchemaMigration {
       Re-reads the database first and refuses if it is no longer at the
       version the plan was made for. Returns
       @{ Succeeded; VersionBefore; VersionAfter; DatabaseChanged;
-         PostChainPending; FailureKind; Output }.
-      Succeeded requires the target version AND, when the contract has
-      post-chain steps, every one of them recorded in the ledger (re-read
-      after the run, on top of the in-transaction verification).
+         PostChainPending; OptionalSkipped; Notices; FailureKind; Output }.
+      Succeeded requires the target version AND every MANDATORY post-chain
+      step recorded in the ledger (re-read after the run, on top of the
+      in-transaction verification). OptionalSkipped names the optional
+      steps still unrecorded after a successful run (they skipped
+      themselves - not a failure); Notices are the NOTICE lines psql
+      printed (e.g. "Optional super-admin password sweep skipped").
       DatabaseChanged is what recovery decisions key off: $false means the
       database was verified unchanged after a failure - same version, and
-      no post-chain ledger row added. FailureKind maps the legacy
-      super-admin remediation's two refusals ('OperatorInputRequired',
-      'OperatorInputIncorrect'); both leave the database unchanged, so the
-      caller may ask again and retry.
+      no post-chain ledger row (mandatory or optional) added. FailureKind
+      maps the legacy super-admin sweep's two refusals
+      ('OperatorInputRequired', 'OperatorInputIncorrect'); both leave the
+      database unchanged.
 
       -SessionSettings (setting name -> SecureString) is handed to the one
-      psql process that runs the chain, and to no other call.
+      psql process that runs the chain, and to no other call. The
+      installer's own flows pass none; only the test suite does.
     #>
     param(
         [Parameter(Mandatory)]$Connection,
@@ -1102,18 +1131,19 @@ function Invoke-DeltaSchemaMigration {
 
     if ($Plan.Action -ne 'Migrate') { throw "Invoke-DeltaSchemaMigration called for a '$($Plan.Action)' plan." }
 
-    $ledgerNames = @($Contract.PostChainSteps | ForEach-Object { $_.LedgerName } | Where-Object { $_ })
+    $allLedgerNames = @($Contract.PostChainSteps | ForEach-Object { $_.LedgerName } | Where-Object { $_ })
+    $mandatoryNames = @(Get-DeltaMandatoryPostChainSteps -Contract $Contract | ForEach-Object { $_.LedgerName } | Where-Object { $_ })
     $before = Get-DeltaDatabaseSchemaState -Connection $Connection -DatabaseName $DatabaseName
     if (-not $before.Initialized -or $before.Version -ne $Plan.FromVersion) {
         return [pscustomobject]@{
             Succeeded = $false; VersionBefore = $before.Version; VersionAfter = $before.Version; DatabaseChanged = $false
-            PostChainPending = @(); FailureKind = $null
+            PostChainPending = @(); OptionalSkipped = @(); Notices = @(); FailureKind = $null
             Output = @("The database is at '$($before.Version)', not at '$($Plan.FromVersion)' as planned. Nothing was run.")
         }
     }
     $postBefore = Get-DeltaPostChainState -Connection $Connection -DatabaseName $DatabaseName -Contract $Contract
 
-    $verifyPath = New-DeltaMigrationVerificationScript -TargetVersion $Plan.TargetVersion -RequiredLedgerNames $ledgerNames
+    $verifyPath = New-DeltaMigrationVerificationScript -TargetVersion $Plan.TargetVersion -RequiredLedgerNames $mandatoryNames
     $pgArgs = @{
         FilePath  = (Join-Path -Path $Connection.BinDirectory -ChildPath 'psql.exe')
         Password  = $Connection.Password
@@ -1132,8 +1162,9 @@ function Invoke-DeltaSchemaMigration {
 
     $after = Get-DeltaDatabaseSchemaState -Connection $Connection -DatabaseName $DatabaseName
     $postAfter = Get-DeltaPostChainState -Connection $Connection -DatabaseName $DatabaseName -Contract $Contract
-    $ledgerComplete = ($ledgerNames.Count -eq 0) -or (-not $postAfter.Error -and @($postAfter.Pending).Count -eq 0)
-    $ledgerChanged = ($ledgerNames.Count -gt 0) -and (
+    $ledgerComplete = ($mandatoryNames.Count -eq 0) -or (-not $postAfter.Error -and @($postAfter.Pending).Count -eq 0)
+    # Any new ledger row - mandatory or optional - is a committed change.
+    $ledgerChanged = ($allLedgerNames.Count -gt 0) -and (
         [bool]$postAfter.Error -or @(@($postAfter.Recorded) | Where-Object { @($postBefore.Recorded) -notcontains $_ }).Count -gt 0)
     $succeeded = ($run.ExitCode -eq 0 -and $after.Version -eq $Plan.TargetVersion -and $ledgerComplete)
     return [pscustomobject]@{
@@ -1142,82 +1173,43 @@ function Invoke-DeltaSchemaMigration {
         VersionAfter     = $after.Version
         DatabaseChanged  = ($after.Version -ne $before.Version) -or (-not $after.Reachable) -or $ledgerChanged
         PostChainPending = @($postAfter.Pending | ForEach-Object { $_.LedgerName })
+        OptionalSkipped  = $(if ($succeeded) { @($postAfter.OptionalUnrecorded | ForEach-Object { $_.LedgerName }) } else { @() })
+        Notices          = @(Get-DeltaPsqlNotices -Output $run.Output)
         FailureKind      = $(if ($succeeded) { $null } else { Get-DeltaMigrationFailureKind -Output $run.Output })
         Output           = $run.Output
     }
 }
 
+function Get-DeltaPsqlNotices {
+    <#
+      The NOTICE messages in psql output ("psql:<file>:<line>: NOTICE:  <text>"
+      or "NOTICE:  <text>"), text only, de-duplicated in order. Official
+      DELTA 0.3.4 reports a skipped optional sweep this way.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Output)
+    $seen = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @($Output)) {
+        if ("$line" -match 'NOTICE:\s+(.+?)\s*$') {
+            $text = $Matches[1]
+            if (-not $seen.Contains($text)) { $seen.Add($text) }
+        }
+    }
+    return $seen.ToArray()
+}
+
 function Get-DeltaMigrationFailureKind {
     <#
       'OperatorInputRequired' / 'OperatorInputIncorrect' when the psql
-      output carries the legacy super-admin remediation's own refusal;
-      $null for any other failure.
+      output carries the legacy super-admin sweep's own refusal; $null for
+      any other failure. The installer supplies no input, so with official
+      0.3.4 neither occurs; 'OperatorInputRequired' means an artifact whose
+      step demands input the installer does not collect (fail closed).
     #>
     param([AllowNull()][AllowEmptyCollection()][string[]]$Output)
     $text = (@($Output) -join "`n")
     if ($text -match $Script:DeltaRemediationInputRequiredPattern) { return 'OperatorInputRequired' }
     if ($text -match $Script:DeltaRemediationInputIncorrectPattern) { return 'OperatorInputIncorrect' }
     return $null
-}
-
-function Test-DeltaOperatorPromptAvailable {
-    <#
-      Can this session ask a person anything? No when PowerShell was
-      started with -NonInteractive, and no for a local console host without
-      an interactive window station (a service or a scheduled task: nobody
-      is there to answer). Yes for an interactive console, and for a remote
-      session (PowerShell Direct / WinRM), whose Read-Host is answered at
-      the caller's own console. Anything else that cannot prompt still
-      makes Read-Host throw, which the caller treats the same way.
-    #>
-    foreach ($arg in [Environment]::GetCommandLineArgs()) {
-        if ($arg -match '^-noni') { return $false }
-    }
-    if ($Host.Name -ne 'ConsoleHost') { return $true }
-    return [Environment]::UserInteractive
-}
-
-function Read-DeltaLegacySuperAdminPassword {
-    <#
-      Asks the operator for the former default super-admin password that
-      DELTA's legacy super-admin remediation checks. Masked input
-      (Read-Host -AsSecureString); the value is returned as a SecureString
-      and only ever reaches the migration's psql process (PGOPTIONS, via
-      Invoke-DeltaPgCommand). Empty input means cancel: returns $null.
-
-      Interactive only: when nobody can be asked (Test-DeltaOperatorPromptAvailable:
-      -NonInteractive, a service or scheduled task) this stops before
-      anything is run, with the database unchanged.
-    #>
-    param([string]$Reason)
-
-    if (-not (Test-DeltaOperatorPromptAvailable)) {
-        Stop-Setup 'This database upgrade needs the former default super-admin password, and this session is not interactive, so it cannot be asked for. Nothing was run and the database was not changed. Run the upgrade from an interactive PowerShell console.'
-    }
-
-    Write-Host ''
-    Write-Host 'Operator input required: former default super-admin password' -ForegroundColor Yellow
-    Write-Host ''
-    if ($Reason) { Write-Host $Reason; Write-Host '' }
-    Write-Host 'This DELTA release disables password login for super-admin accounts that'
-    Write-Host 'still use the former default super-admin password. To check the existing'
-    Write-Host 'accounts, enter the former default super-admin password from your'
-    Write-Host 'authorized release records (see the DELTA installation guide).'
-    Write-Host ''
-    Write-Host 'Accounts that use it will have password login disabled; no other account'
-    Write-Host 'is changed. The value is passed only to the database for this check. It is'
-    Write-Host 'not displayed, logged or saved.'
-    Write-Host ''
-    Write-Host 'Press Enter without a value to cancel. The database will not be changed.'
-    Write-Host ''
-    try {
-        $value = Read-Host -Prompt 'Former default super-admin password' -AsSecureString
-    }
-    catch {
-        Stop-Setup "The former default super-admin password could not be asked for ($($_.Exception.Message)). Nothing was run and the database was not changed. Run the upgrade from an interactive PowerShell console."
-    }
-    if (-not $value -or $value.Length -eq 0) { return $null }
-    return $value
 }
 
 # ---------------------------------------------------------------------------
