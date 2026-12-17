@@ -2,6 +2,10 @@
 
 All notable changes to the DELTA Windows Installer will be documented in this file.
 
+## [1.0.15]
+
+Adds support for DELTA v0.3.4 and fixes the PostGIS download URL.
+
 ## [1.0.14]
 
 ### Changed
