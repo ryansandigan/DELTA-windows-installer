@@ -1214,7 +1214,7 @@ $Script:Console.Clear()
 Invoke-DeltaFailureRecovery
 Assert-Equal -Name 'G9. a failed main-menu action (never reached deployment) prints no recovery text' -Expected 0 -Actual $Script:Console.Count
 
-# G9b. Restart after recovery (WS2022 VM run 20261215-174823: a service-managed
+# G9b. Restart after recovery (found in testing: a service-managed
 #      update failed at the remediation, was rolled back and restored, and was
 #      left Stopped). Restart only what this run stopped, only when the restored
 #      runtime/database pair is verified, and health-check it. Child scope: the

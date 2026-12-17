@@ -7237,7 +7237,7 @@ function Resume-DeltaAfterFailureRecovery {
       earlier) is never started by the installer, and no service is created
       for it: Restore-DeltaServiceLaunchMode has already removed the one
       this run registered, and its start command is printed instead.
-      (WS2022 VM run 20261215-174823: a service-managed 0.3.3 update failed
+      (Found in testing: a service-managed 0.3.3 update failed
       at the remediation, was rolled back and restored, and was left
       Stopped.)
     #>

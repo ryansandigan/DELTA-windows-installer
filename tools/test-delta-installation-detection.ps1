@@ -134,7 +134,7 @@ $a = Resolve-DeltaInstallationState -Facts (New-Facts -Set @{ RegistryInstallPat
 Assert-True  -Name 'A. ambiguous: both locations are named' -Condition (($a.Findings -join ' ') -match 'D:\\DELTA' -and ($a.Findings -join ' ') -match 'C:\\DELTA')
 
 # A2. Target runtime = what would actually be staged: never a version lower
-#     than the bundled runtime (WS2022 VM run 20261215-164804: latest release
+#     than the bundled runtime (found in testing: latest release
 #     0.3.3, bundled 0.3.4 -> "already current" on 0.3.3, and "0.2.3 -> 0.3.3"
 #     approved on the legacy install while 0.3.4 was deployed).
 $b034 = @{ LatestVersion = '0.3.3'; BundledVersion = '0.3.4'; BundledSchema = '0.3.4' }
@@ -342,7 +342,7 @@ $check = { param($approved) try { Assert-DeltaStagedRuntimeMatchesApproval -Appr
 Assert-Equal -Name 'D2. approved 0.3.4, staged 0.3.4: continues' -Expected 'ok' -Actual (& $check '0.3.4')
 Assert-Equal -Name 'D2. approved v0.3.4 (tag form), staged 0.3.4: continues' -Expected 'ok' -Actual (& $check 'v0.3.4')
 $r = & $check '0.3.3'
-Assert-True  -Name 'D2. approved 0.3.3, staged 0.3.4 (run 20261215 T2-jordan): stops, nothing changed' -Condition ($r -match '^stopped: ' -and $r -match '0\.3\.4' -and $r -match '0\.3\.3 was approved' -and $r -match 'Nothing on this server was changed')
+Assert-True  -Name 'D2. approved 0.3.3, staged 0.3.4 (legacy update): stops, nothing changed' -Condition ($r -match '^stopped: ' -and $r -match '0\.3\.4' -and $r -match '0\.3\.3 was approved' -and $r -match 'Nothing on this server was changed')
 & $setStaged '0.3.4-beta'
 Assert-True  -Name 'D2. staged 0.3.4-beta vs approved 0.3.4: not provably equal, stops' -Condition ((& $check '0.3.4') -match '^stopped: ')
 & $setStaged $null

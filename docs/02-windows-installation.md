@@ -128,7 +128,7 @@ The **target runtime** is the version this run would actually stage (`Resolve-De
 | GitHub not reachable | bundled runtime | `0.3.4 (bundled; GitHub not reachable)` |
 | Both known but not comparable as versions | **none**: the state is Ambiguous, with no default operation (fail closed) | `unknown (latest release X and bundled Y cannot be compared)` |
 
-Until this rule (found on the WS2022 test VM, December 2026), a newer bundled runtime was ignored whenever GitHub answered: an installation on the latest release was reported "already current", and a legacy update was approved as `runtime 0.2.3 -> 0.3.3` while 0.3.4 was deployed.
+Until this rule (found in testing, December 2026), a newer bundled runtime was ignored whenever GitHub answered: an installation on the latest release was reported "already current", and a legacy update was approved as `runtime 0.2.3 -> 0.3.3` while 0.3.4 was deployed.
 
 | Detected state | Proposed | Enter means |
 |---|---|---|
@@ -215,7 +215,7 @@ Setup then starts the service and runs the same startup check as a deployment: p
 | DELTA was stopped before the run | Stays stopped. |
 | Legacy launch mode (no service; installer v1.0.11 and earlier) | Never started by the installer, and no service is created for it. Start it with `start.bat` as before. |
 
-This was found on the WS2022 test VM (December 2026): a service-managed update that failed at the pre-release 0.3.4 remediation was rolled back and restored, but left Stopped.
+This was found in testing (December 2026): a service-managed update that failed at the pre-release 0.3.4 remediation was rolled back and restored, but left Stopped.
 
 ### DELTA 0.3.4: super-admin remediations and the administrator account
 
