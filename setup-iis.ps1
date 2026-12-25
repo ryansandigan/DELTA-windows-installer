@@ -649,11 +649,11 @@ function Show-DeltaArrDetectionSummary {
     }
     Write-Host 'Reverse Proxy (system.webServer/proxy)'
     Write-Host ''
-    $reverseProxyLabels = @('Enabled', 'Preserve Host Header', 'Forwarded Headers Allowed')
+    $reverseProxyLabels = @('Enabled', 'Preserve Host Header', 'Proxy Variables Allowed')
     $reverseProxyLabelWidth = (($reverseProxyLabels | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum) + 4
     Write-Detail ("{0,-$reverseProxyLabelWidth}{1}" -f 'Enabled', $(if ($Detection.ProxyEnabled) { 'Yes' } else { 'No' }))
     Write-Detail ("{0,-$reverseProxyLabelWidth}{1}" -f 'Preserve Host Header', $(if ($Detection.PreserveHostHeaderEnabled) { 'Yes' } else { 'No' }))
-    Write-Detail ("{0,-$reverseProxyLabelWidth}{1}" -f 'Forwarded Headers Allowed', $(if ($Detection.ForwardedServerVariablesAllowed) { 'Yes' } else { 'No' }))
+    Write-Detail ("{0,-$reverseProxyLabelWidth}{1}" -f 'Proxy Variables Allowed', $(if ($Detection.ForwardedServerVariablesAllowed) { 'Yes' } else { 'No' }))
     Write-Host ''
     Write-Host ('-' * $Script:BannerWidth)
 }
@@ -714,7 +714,7 @@ function Read-DeltaArrInstallConfirmation {
                 Write-Detail 'Enable system.webServer/proxy preserveHostHeader (machine-wide)'
             }
             if ($ForwardedServerVariablesNeedAllowing) {
-                Write-Detail 'Permit X-Forwarded-Proto/Host/Port server variables (machine-wide)'
+                Write-Detail 'Permit the X-Forwarded-Proto/Host/Port and Origin server variables (machine-wide)'
             }
             Write-Host ''
         }
@@ -2904,6 +2904,13 @@ try {
                 Sync-DeltaPublicUrlEnvironment -Domain $pendingPublicUrlSync.Domain -Https:$pendingPublicUrlSync.Https
             }
 
+            # Installer v1.0.16: the certificate review above may have
+            # changed the topology (an HTTPS binding added or removed), so
+            # the origin and HTTPS-only rules are brought in line now, in
+            # place (lib\DeltaReverseProxy.Origin.ps1; docs\02, Proxy
+            # topology and HTTPS-only). Never throws; reports what it did.
+            [void](Invoke-DeltaReverseProxyOriginRepair -AppRoot $Script:DeltaInstallPath -Mode Auto -Quiet -Title 'Reverse Proxy Login Compatibility')
+
             Show-DeltaIisManagementMenu
         }
         exit 0
@@ -2974,6 +2981,12 @@ try {
     # both the HTTP/HTTPS configuration and the website start have
     # completed, never a scheme guessed ahead of either.
     Sync-DeltaPublicUrlEnvironment -Domain $Script:DeltaWebsiteDomain -Https:$sslResult.HttpsConfigured
+
+    # Installer v1.0.16: with the HTTPS binding (if any) now in place, the
+    # HTTPS-only rule is added in place when the topology calls for it, and
+    # the origin rule (already in the freshly generated web.config) is
+    # confirmed - lib\DeltaReverseProxy.Origin.ps1. Never throws.
+    [void](Invoke-DeltaReverseProxyOriginRepair -AppRoot $Script:DeltaInstallPath -Mode Auto -Quiet -Title 'Reverse Proxy Login Compatibility')
 
     Show-DeltaIisSslSummary -SslResult $sslResult
 

@@ -91,6 +91,13 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path -Path $PSScriptRoot -ChildPath 'DeltaInstaller.Common.ps1')
 
+# The reverse-proxy origin rule (installer v1.0.16): pure detection/insert
+# logic used by the Doctor's own website checks and by New-DeltaIisWebConfig,
+# plus the targeted repair setup.ps1 runs. Loaded here so every consumer of
+# this file (doctor.ps1, setup-iis.ps1, setup-nginx.ps1, uninstall.ps1 and
+# setup.ps1, all through lib\DeltaDoctor.ReverseProxy.ps1) has it.
+. (Join-Path -Path $PSScriptRoot -ChildPath 'DeltaReverseProxy.Origin.ps1')
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -1033,12 +1040,15 @@ function Test-DeltaIisPreserveHostHeaderEnabled {
     }
 }
 
-# The three server variables templates\iis\web.config's own DELTA Reverse
-# Proxy rule sets (X-Forwarded-Proto/Host/Port) - the one place this list
+# The server variables templates\iis\web.config's own rules set - the three
+# X-Forwarded-Proto/Host/Port variables of the DELTA Reverse Proxy rule, and
+# (installer v1.0.16) HTTP_ORIGIN, set by the "DELTA Origin (fixed public
+# origin)" rule (lib\DeltaReverseProxy.Origin.ps1). The one place this list
 # is defined, consumed both by the machine-wide allow-list check below and
 # by setup-iis.ps1's own Confirm-DeltaArrPostInstallState (which adds
-# whichever of these three are still missing).
-$Script:DeltaIisRequiredForwardedServerVariables = @('HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_HOST', 'HTTP_X_FORWARDED_PORT')
+# whichever of these are still missing). The variable keeps its original
+# name so existing callers are unchanged.
+$Script:DeltaIisRequiredForwardedServerVariables = @('HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_HOST', 'HTTP_X_FORWARDED_PORT', 'HTTP_ORIGIN')
 
 function Get-DeltaIisAllowedServerVariableNames {
     <#
@@ -1398,6 +1408,10 @@ function New-DeltaIisWebConfig {
         '__DELTA_BACKEND_PORT__' = $Script:DeltaBackendPort
         '__DELTA_SERVER_NAME__'  = $Script:DeltaWebsiteDomain
     }
+    # The origin rule's host and anchored pattern (lib\DeltaReverseProxy.Origin.ps1).
+    # Every domain Test-DeltaWebsiteDomain accepts is a valid origin host.
+    $originReplacements = Get-DeltaOriginTemplateReplacements -HostName $Script:DeltaWebsiteDomain
+    foreach ($token in $originReplacements.Keys) { $replacements[$token] = $originReplacements[$token] }
 
     Write-Step 'Writing DELTA reverse proxy configuration (web.config)...'
     Write-DeltaTemplateFile -TemplatePath $Script:DeltaIisWebConfigTemplate -DestinationPath $webConfigPath -Description 'DELTA web.config' -Replacements $replacements
@@ -2222,7 +2236,7 @@ function Get-DeltaDoctorIisPrerequisiteChecks {
     # merely to be "more correct" - see
     # Test-DeltaIisForwardedServerVariablesAllowed's own header for the
     # real, confirmed HTTP 500.52 failure mode this guards against.
-    $checks.Add((New-DeltaDoctorCheck -Label 'Forwarded headers (X-Forwarded-Proto/Host/Port) permitted at the server level.' -Passed $arrDetection.ForwardedServerVariablesAllowed))
+    $checks.Add((New-DeltaDoctorCheck -Label 'Proxy server variables (X-Forwarded-Proto/Host/Port, Origin) permitted at the server level.' -Passed $arrDetection.ForwardedServerVariablesAllowed))
 
     $ready = $iisDetection.Installed -and
              (@($arrDetection.Components | Where-Object { -not $_.Installed }).Count -eq 0) -and
@@ -2349,7 +2363,40 @@ function Get-DeltaDoctorWebsiteChecks {
     $needsRepair = -not ($appPoolExists -and $httpBinding -and $webConfigExists -and $rewriteRulePresent -and $backendPortMatches `
         -and $forwardedProtoConfigured -and $forwardedHostConfigured -and $forwardedPortConfigured)
 
-    return [PSCustomObject]@{ ManagedSite = $site; CanRepair = $true; NeedsRepair = $needsRepair; Checks = $checks }
+    # Installer v1.0.16: the origin rule (lib\DeltaReverseProxy.Origin.ps1).
+    # Only assessed once the structural checks above pass - a missing or
+    # broken proxy rule is repaired by regenerating web.config, which
+    # already includes the origin rule. On an otherwise healthy site a
+    # missing or outdated origin rule is its own, targeted repair
+    # (OriginRuleNeedsRepair) that keeps every custom rule, never a
+    # regenerated file.
+    $originRuleNeedsRepair = $false
+    if (-not $needsRepair -and $webConfigExists) {
+        $originHosts = @(Get-DeltaIisSiteOriginHostNames -Site $site)
+        if ($originHosts.Count -ne 1) {
+            $checks.Add((New-DeltaDoctorCheck -Label 'Login origin rule (HTTPS form posts).' -Passed $false -Severity 'Warning' `
+                -Detail "The site must answer to exactly one host name for the origin rule (found: $(if ($originHosts.Count) { $originHosts -join ', ' } else { 'none' }))."))
+        }
+        else {
+            $originAnalysis = Get-DeltaIisWebConfigOriginAnalysis -Content (Get-Content -LiteralPath $webConfigPath -Raw) -HostName $originHosts[0] -BackendPort $ExpectedBackendPort
+            switch ($originAnalysis.State) {
+                'Current' {
+                    $checks.Add((New-DeltaDoctorCheck -Label 'Login origin rule (HTTPS form posts).' -Passed $true))
+                }
+                { $_ -in @('Missing', 'Stale') } {
+                    $originRuleNeedsRepair = $true
+                    $checks.Add((New-DeltaDoctorCheck -Label 'Login origin rule (HTTPS form posts).' -Passed $false `
+                        -Detail "$(if ($originAnalysis.State -eq 'Missing') { 'Missing - HTTPS logins are refused with HTTP 400.' } else { "Outdated: $($originAnalysis.Reason)" }) Repairable in place; custom rules are kept."))
+                }
+                default {
+                    $checks.Add((New-DeltaDoctorCheck -Label 'Login origin rule (HTTPS form posts).' -Passed $false -Severity 'Warning' `
+                        -Detail "Not changed automatically: $($originAnalysis.Reason)"))
+                }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{ ManagedSite = $site; CanRepair = $true; NeedsRepair = $needsRepair; OriginRuleNeedsRepair = $originRuleNeedsRepair; Checks = $checks }
 }
 
 # ---------------------------------------------------------------------------
@@ -2459,6 +2506,18 @@ function Invoke-DeltaIisConfigurationCheckup {
         Write-Success 'No problems found.'
         Write-Host ''
         return [PSCustomObject]@{ Healthy = $true; Site = $websiteResult.ManagedSite }
+    }
+
+    # Installer v1.0.16: an otherwise healthy site whose only problem is the
+    # origin rule gets the targeted in-place repair (the same one setup.ps1
+    # runs), never a regenerated web.config.
+    $originOnly = $websiteResult.CanRepair -and -not $websiteResult.NeedsRepair -and
+        ($websiteResult.PSObject.Properties.Name -contains 'OriginRuleNeedsRepair') -and $websiteResult.OriginRuleNeedsRepair
+    if ($originOnly) {
+        $originResults = @(Invoke-DeltaReverseProxyOriginRepair -AppRoot $Script:DeltaInstallPath -Mode Prompt)
+        $originFixed = @($originResults | Where-Object { $_.Provider -eq 'IIS' -and $_.SiteName -eq $Script:DeltaIisSiteName -and $_.State -in @('Changed', 'Current') }).Count -gt 0
+        Write-Host ''
+        return [PSCustomObject]@{ Healthy = $originFixed; Site = $websiteResult.ManagedSite }
     }
 
     if (-not ($websiteResult.CanRepair -and $websiteResult.NeedsRepair)) {

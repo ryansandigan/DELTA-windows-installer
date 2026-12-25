@@ -67,7 +67,7 @@ The persistence layer. PostGIS is not optional tooling bolted on for convenience
 
 ### Nginx
 
-Not part of the application at all — it is deployment infrastructure, sitting in front of the Node process to terminate TLS and reverse-proxy plain HTTP internally. The application reads `x-forwarded-for`/`x-real-ip` headers directly rather than relying on an Express `trust proxy` setting, which makes it agnostic to which reverse proxy implementation (Nginx for Windows, Nginx for Linux, IIS, or otherwise) sits in front of it. See [02 §Reverse proxy](02-windows-installation.md#reverse-proxy-configuration) / [03 §Reverse proxy](03-linux-installation.md#reverse-proxy-configuration).
+Not part of the application at all — it is deployment infrastructure, sitting in front of the Node process to terminate TLS and reverse-proxy plain HTTP internally. The application reads `x-forwarded-for`/`x-real-ip` headers directly rather than relying on an Express `trust proxy` setting, which makes it agnostic to which reverse proxy implementation (Nginx for Windows, Nginx for Linux, IIS, or otherwise) sits in front of it. One proxy-side requirement exists since DELTA 0.3.3: React Router 8's CSRF check compares the `Origin` header with the plain-HTTP URL the application rebuilds, so an HTTPS proxy must rewrite the site's own exact HTTPS origin (the "origin rule", [02 §The origin rule](02-windows-installation.md#the-origin-rule-delta-033-and-later-installer-v1016)). See [02 §Reverse proxy](02-windows-installation.md#reverse-proxy-configuration) / [03 §Reverse proxy](03-linux-installation.md#reverse-proxy-configuration).
 
 ## Runtime vs. installation tooling vs. deployment tooling
 

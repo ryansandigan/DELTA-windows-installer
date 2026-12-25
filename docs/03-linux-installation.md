@@ -114,6 +114,8 @@ server {
 
 The same warning applies: without HTTPS in front of the app, `NODE_ENV=production`'s `Secure` cookie flag will silently break login persistence.
 
+**DELTA 0.3.3 and later also need the origin rule** (a `map` plus `proxy_set_header Origin $delta_proxy_origin;`), exactly as on Windows. Without it every login through HTTPS fails with HTTP 400. See [Windows §The origin rule](02-windows-installation.md#the-origin-rule-delta-033-and-later-installer-v1016); the configuration is OS-independent.
+
 ## Differences from Windows
 
 | Aspect | Linux | Windows | Notes |

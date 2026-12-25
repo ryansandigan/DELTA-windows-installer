@@ -1371,6 +1371,10 @@ function New-DeltaNginxConfiguration {
         '__DELTA_ENV_PATH__'     = $Script:DeltaEnvPath
         '__DELTA_SERVER_NAME__'  = $Script:DeltaWebsiteDomain
     }
+    # The HTTPS template's origin rule (lib\DeltaReverseProxy.Origin.ps1);
+    # the HTTP template has no such tokens, so this is a no-op there.
+    $originReplacements = Get-DeltaOriginTemplateReplacements -HostName $Script:DeltaWebsiteDomain
+    foreach ($token in $originReplacements.Keys) { $vHostReplacements[$token] = $originReplacements[$token] }
 
     Write-Step "Writing DELTA reverse proxy configuration ($deltaVHostMode)..."
     Write-DeltaTemplateFile -TemplatePath $deltaVHostTemplate -DestinationPath $Script:DeltaVHostConfigPath -Description "DELTA virtual host configuration ($deltaVHostMode)" -Replacements $vHostReplacements

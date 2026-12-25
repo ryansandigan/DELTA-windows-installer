@@ -1894,6 +1894,24 @@ Nothing from `Show-DeltaNginxSummary`'s own section list should be dropped merel
 
 ---
 
+### Addendum: the login origin rule (installer v1.0.16, DELTA 0.3.3 and later)
+
+**Status: Implemented. The in-place repair is validated end to end in a test environment (admin and regular-user logins, negative origins, custom configuration kept, rollback, repeated runs, HTTPS-only and the HTTPS binding round trip); the template path awaits the v1.0.16 release-gate run.** Design and rationale: [02 — The origin rule](../02-windows-installation.md#the-origin-rule-delta-033-and-later-installer-v1016).
+
+DELTA 0.3.3 (React Router 8) refuses every form POST whose `Origin` differs from the plain-HTTP URL the application rebuilds. So behind this site's HTTPS binding every login failed with HTTP 400 until this rule existed. The Phase 4 "X-Forwarded parity" work above does not help, because the application never reads `X-Forwarded-Proto` for this check.
+
+What changed in `setup-iis.ps1`'s own scope:
+- `templates\iis\web.config` carries a first rule, `DELTA Origin (fixed public origin)`. It has three anchored conditions (`{HTTPS}`, exact `{HTTP_HOST}`, exact `https://` `{HTTP_ORIGIN}`), sets `HTTP_ORIGIN` to `http://<host>`, and uses action `None`. `New-DeltaIisWebConfig` fills `__DELTA_ORIGIN_HOST__` and `__DELTA_ORIGIN_HOST_PATTERN__` from the website domain.
+- `HTTP_ORIGIN` joined `$Script:DeltaIisRequiredForwardedServerVariables`, so Phase 4's `Confirm-DeltaArrPostInstallState` adds it machine-wide like the X-Forwarded variables. For the same 500.52 reason it is never declared in the site's `web.config`. On an existing server, re-running setup-iis.ps1 asks before adding it (an IIS restart, as for any allow-list change).
+- The Doctor's prerequisite check covers the new variable. The website checks add "Login origin rule (HTTPS form posts)", assessed only once the structural checks pass. When the origin rule is the only problem, `Invoke-DeltaIisConfigurationCheckup` offers the **targeted** in-place repair from `lib\DeltaReverseProxy.Origin.ps1` (custom rules kept), not `Repair-DeltaIisManagedWebsite`'s regenerated file. A broken proxy rule is still repaired by regeneration, and the regenerated file already includes the origin rule.
+- `setup.ps1` repairs existing IIS sites in place after each deployment (02 describes which layouts are recognised and which are only reported).
+
+HTTPS-only (same release): the topology classification and the `DELTA HTTPS only` rule, described in [02 — Proxy topology and HTTPS-only](../02-windows-installation.md#proxy-topology-and-https-only-installer-v1016). After the certificate steps, both in the fresh flow and the existing-site flow, setup-iis.ps1 runs the same in-place repair, so an HTTPS binding added or removed there brings the HTTPS-only rule in line at once. HSTS remains an open decision.
+
+Lifecycle (same release): the origin rule is temporary. A runtime check by behaviour decides whether it is still needed, and an installer-managed rule is retired with backup, validation of the login path through the proxy, and rollback once a runtime handles the proxy itself. See [02 — Compatibility and retirement](../02-windows-installation.md#compatibility-and-retirement-the-origin-rule-is-temporary). `DELTA HTTPS only` is not retired with it.
+
+---
+
 # Roadmap
 
 Phases 1 through 6 are implemented (see the Status table at the top of this document for the current, authoritative phase count and numbering - kept up to date there rather than duplicated here). Implementation proceeds in order, exactly as `TODO-setup-nginx-enhancements.md`'s own phases were built one at a time - each phase above is written assuming every earlier phase already exists.

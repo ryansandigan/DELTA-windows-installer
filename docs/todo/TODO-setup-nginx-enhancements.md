@@ -22,8 +22,9 @@ Phases are implemented one at a time, in order. Do not start a phase before the 
 | 6 | Existing Certificate Handling | Completed |
 | 7 | Managed Runtime State | Completed |
 | 8 | Port Prerequisite Check | Completed |
+| 9 | Login Origin Rule (DELTA 0.3.3 and later) | Implemented and validated end to end in a test environment |
 
-**All currently planned phases are complete.** There is no pending phase at this time - any further work on `setup-nginx.ps1` requires a new phase to be added to this document (and its own Design Principles/roadmap updated) before implementation starts, per this file's own "do not start a phase before the previous one is marked Completed" rule.
+Phase 9 was added for installer v1.0.16 (see its section at the end of this document). Any further work on `setup-nginx.ps1` requires a new phase to be added to this document (and its own Design Principles/roadmap updated) before implementation starts, per this file's own "do not start a phase before the previous one is marked Completed" rule.
 
 ---
 
@@ -315,3 +316,59 @@ Validated directly against the real installation on the development machine: the
 All phases originally planned for this document (1 through 8) are **Completed**. `setup-nginx.ps1` now covers: shared DELTA installation discovery, an SSL certificate wizard with safe handling of an already-installed certificate, dedicated HTTP/HTTPS templates chosen automatically, automatic backend port detection from the DELTA `.env` file, an administrator-configured public website domain, a managed runtime state model (pid file as source of truth, cross-validated against the process list) driving both startup verification and the existing-installation management menu, and a fail-fast port prerequisite check that runs before any change is made - all baked into a single, self-documenting generated NGINX configuration that is validated with `nginx -t` before NGINX is ever started or reloaded.
 
 There is no pending phase. Any further enhancement to `setup-nginx.ps1` requires a new phase to be added to this document first - see this file's own "Phases are implemented one at a time, in order" rule at the top.
+---
+
+# 9. Login Origin Rule (DELTA 0.3.3 and later)
+
+**Status: Implemented and validated end to end in a test environment (below).** Design and rationale: [02 — The origin rule](../02-windows-installation.md#the-origin-rule-delta-033-and-later-installer-v1016).
+
+## Objective
+
+DELTA 0.3.3 (React Router 8) refuses every form POST whose `Origin` header differs from the plain-HTTP URL the application rebuilds. Behind `delta-https.conf` every login therefore failed with HTTP 400. `X-Forwarded-Proto` does not help, because the application never reads it for this check. The HTTPS vhost must rewrite the site's own exact HTTPS origin, and only that origin.
+
+## Implementation
+
+- `templates\nginx\delta-https.conf` defines, at http level (the file is included inside `http {}` through `conf.d\*.conf`):
+
+  ```nginx
+  map "$scheme|$host|$http_origin" $delta_proxy_origin {
+      default $http_origin;
+      "~*^https\|<host-pattern>\|https://<host-pattern>$" "http://<host>";
+  }
+  ```
+
+  and `proxy_set_header Origin $delta_proxy_origin;` in the 443 `location /`. `New-DeltaNginxConfiguration` fills `__DELTA_ORIGIN_HOST__` and `__DELTA_ORIGIN_HOST_PATTERN__` from the website domain. `delta-http.conf` needs no rule, because over plain HTTP the browser's `http://` origin already matches.
+- An empty map value (no `Origin` sent) means NGINX sends no `Origin` header, so non-browser clients behave exactly as before.
+- `setup.ps1` repairs an existing installer-generated `delta.conf` in place after each deployment (`Invoke-DeltaNginxOriginRuleRepair`, `lib\DeltaReverseProxy.Origin.ps1`):
+  - back up to `<AppRoot>-backups\proxy-origin-<timestamp>\`, never into `conf.d`;
+  - insert or update only the map and the `Origin` header;
+  - `nginx -t`, then reload a running NGINX;
+  - restore byte for byte on any failure.
+
+  `delta.conf` is parsed by a brace-aware tokenizer, not by regular expressions, so comments, quoted strings, nested and additional DELTA locations, and IPv6 `listen` lines are handled. Layouts it cannot edit safely are reported, not changed. 02 lists them, including a location that relies on inherited `proxy_set_header` directives, which adding a header would silently drop.
+- doctor.ps1's Reverse Proxy Detection reports an HTTPS `delta.conf` without the current rule as a configuration fault.
+- Topology (02, "Proxy topology and HTTPS-only"):
+  - A plain-HTTP `delta.conf` whose host `PUBLIC_URL` names as `https://` is reported as "TLS terminated upstream", not as OK.
+  - A TLS `delta.conf` whose port 80 server proxies to DELTA instead of redirecting keeps working, with a note; it is not changed.
+  - The HTTPS template's port 80 redirect stays unconditional (released behaviour). A TLS-offloading front end must forward to port 443, which the origin rule requires anyway.
+
+## Lifecycle
+
+The map and header are a temporary workaround. Before adding or keeping them, setup.ps1 checks the running DELTA's behaviour, never its version. Once a runtime handles the proxy itself, the installer-managed map and header, with their marker comments, are retired:
+- backup;
+- `nginx -t`, then reload;
+- a login POST through NGINX must pass;
+- otherwise restore and reload.
+
+A changed rule is never removed, and a stopped NGINX is not retired. See [02 — Compatibility and retirement](../02-windows-installation.md#compatibility-and-retirement-the-origin-rule-is-temporary).
+
+## Validation so far
+
+- `tools\test-delta-reverse-proxy-origin.ps1`: template rendering, the v1.0.15 layout, custom layouts, unsupported layouts, idempotency, and backup and rollback against stubbed `nginx -t`/reload.
+- nginx 1.29.2 for Windows (the pinned version; PGP signature verified) on loopback with TLS. Both the fresh template and a v1.0.15 `delta.conf` repaired by the code pass `nginx -t`. The backend receives `http://<host>` only for the exact `https://<host>` origin (case-insensitive). Foreign, suffix and subdomain lookalikes, an explicit port, `null`, a different `Host`, and an absent `Origin` all pass through unchanged (10 probes per configuration).
+
+- DELTA 0.3.4 behind nginx 1.29.2 for Windows with TLS in the Windows Server test environment (IIS stopped), a v1.0.15 `delta.conf` with a custom location and response header, repaired by the installer code as `setup.ps1` runs it. 35 of 35 checks as expected: admin and regular-user logins through HTTPS in both request modes, wrong passwords reaching authentication, the negative origin cases, `nginx -t` and reload, backup outside `conf.d`, rollback on a failed write, repeated runs unchanged, the custom additions still active, the lifecycle probe before and after the repair, a forced retirement restored by its own login check, and the port-80 redirect.
+
+## Still required before release
+
+- The release-gate run of the built package: `setup.ps1` from the ZIP upgrading a v1.0.15 installation.

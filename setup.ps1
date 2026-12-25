@@ -168,6 +168,14 @@ $Script:DeltaRuntimeSourceDirectory = Join-Path -Path $Script:ProjectRoot -Child
 # init_db.ps1 and upgrade_database.ps1. See that file's own header.
 . (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaDatabaseMigration.ps1')
 
+# Reverse proxy detection (IIS, NGINX) and, through it, the reverse-proxy
+# origin rule (installer v1.0.16, lib\DeltaReverseProxy.Origin.ps1): after a
+# deployment, setup.ps1 repairs an existing IIS or NGINX configuration in
+# place so HTTPS logins work with DELTA 0.3.3 and later - see
+# Invoke-DeltaReverseProxyOriginRepair. The same files setup-iis.ps1,
+# setup-nginx.ps1 and doctor.ps1 load; nothing in them runs on load.
+. (Join-Path -Path $Script:ProjectRoot -ChildPath 'lib\DeltaDoctor.ReverseProxy.ps1')
+
 # ---------------------------------------------------------------------------
 # Deployment safety state (installer v1.0.14)
 #
@@ -1254,6 +1262,13 @@ function Show-DeltaManagementMenu {
     # without actually resolving the condition. Either way the operator gets
     # the ordinary menu on the next pass instead of the same prompt forever.
     $handledRepairConditions = @()
+
+    # Installer v1.0.16: once per menu session, an existing IIS or NGINX
+    # front end that lacks the reverse-proxy origin rule (HTTPS logins fail
+    # without it) is reported and its in-place repair offered - asked, not
+    # automatic, because nothing on this path was approved to change yet.
+    # Silent when every configuration is already current or none exists.
+    [void](Invoke-DeltaReverseProxyOriginRepair -AppRoot $existingInstallPath -Mode Prompt -Quiet -Title 'Reverse Proxy Login Compatibility')
 
     while ($true) {
         $portNumber = $null
@@ -7905,6 +7920,16 @@ try {
     Confirm-DeltaRuntimeStarted
     Confirm-DeltaDeploymentActivated
     Register-DeltaInstallation
+
+    # Installer v1.0.16: an existing IIS or NGINX front end for this DELTA is
+    # brought up to the reverse-proxy origin rule in place (custom rules,
+    # headers and bindings kept; backed up, validated, rolled back on
+    # failure). Runs after the deployment is registered and never throws: a
+    # proxy problem is reported, it never triggers the deployment's own
+    # failure recovery. A fresh install has no proxy yet - the optional
+    # reverse-proxy setup offered in the summary uses templates that
+    # already carry the rule.
+    $Script:DeltaReverseProxyOriginResults = @(Invoke-DeltaReverseProxyOriginRepair -AppRoot $Script:DeltaRuntimeRoot -Mode Auto -Quiet -Title 'Reverse Proxy Login Compatibility')
 
     # Phase 5 (Windows Service) is now Install-DeltaWindowsService, above.
     # Start-DeltaRuntimeForValidation/Confirm-DeltaRuntimeStarted are

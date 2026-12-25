@@ -521,9 +521,15 @@ Restart-Service DeltaApp
 
 ## Reverse proxy configuration
 
-The application reads `x-forwarded-for`/`x-real-ip` headers directly and derives cookie security from `NODE_ENV` rather than `req.secure` (full detail: [05 — Reverse proxy compatibility](05-windows-compatibility-assessment.md#reverse-proxy-compatibility)) — no Express `trust proxy` setting is needed, and Nginx for Windows requires no non-standard configuration:
+The application reads `x-forwarded-for`/`x-real-ip` headers directly and derives cookie security from `NODE_ENV` rather than `req.secure` (full detail: [05 — Reverse proxy compatibility](05-windows-compatibility-assessment.md#reverse-proxy-compatibility)) — no Express `trust proxy` setting is needed. **Since DELTA 0.3.3, one proxy-side rule is required for HTTPS: the origin rule below.** Without it every login and form POST through an HTTPS proxy fails with HTTP 400.
 
 ```nginx
+# http level (C:\nginx\conf\conf.d\*.conf is included inside http {})
+map "$scheme|$host|$http_origin" $delta_proxy_origin {
+    default $http_origin;
+    "~*^https\|delta\.example\.org\|https://delta\.example\.org$" "http://delta.example.org";
+}
+
 server {
     listen 443 ssl;
     server_name delta.example.org;
@@ -536,11 +542,130 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Origin $delta_proxy_origin;
     }
 }
 ```
 
 **This step is not optional.** With `NODE_ENV=production` and no TLS-terminating front end, the browser will refuse the `Secure` session cookie and login will not persist — this is a property of the application, true on every platform, not a Windows-specific bug.
+
+### The origin rule (DELTA 0.3.3 and later; installer v1.0.16)
+
+**Why it is needed.** DELTA 0.3.3 moved to React Router 8. Before any action runs, React Router compares the browser's `Origin` header with the origin of the URL the application rebuilds for the request, unless the host is in the build's `allowedActionOrigins` list. The official builds ship that list empty. `@react-router/serve` never enables Express `trust proxy`, so the URL is always rebuilt as `http://<Host>`, and `X-Forwarded-Proto` is ignored. Behind an HTTPS proxy the browser sends `Origin: https://<host>`, the two never match, and every POST is refused with HTTP 400 before authentication runs. `.data` requests log `Error: Bad Request`. Document POSTs log "`request.url` origin does not match `origin` header" and return a plain `Bad Request`. Direct `http://localhost:<PORT>` access is unaffected because there the origins match. This is a property of the official artifact, not of the installer version: it began with the 0.3.3 builds. It was reproduced in a Windows Server 2022 test environment behind IIS/ARR with TLS.
+
+**What the rule does.** It rewrites the `Origin` header **only** when all three hold: the request arrived over HTTPS, the `Host` is exactly the site's public host name, and the `Origin` is exactly `https://<that host>`. In that one case the header becomes `http://<that host>`, the origin the application rebuilds. Every other value passes through unchanged and is still refused by the application: a foreign origin, a suffix or subdomain lookalike, an explicit port, a path, `null`, or a forged `Host`. No `Origin` at all also passes unchanged and is accepted, as before. CSRF protection stays on, and the header is never stripped. The application, its build, and `dts_shared_binary` are not modified.
+
+| | IIS | NGINX |
+|---|---|---|
+| Where | The site's `web.config`: rule `DELTA Origin (fixed public origin)`, first in `<rules>` (after any `<clear/>`), before the proxy rule | `delta.conf`: a `map` at http level, plus `proxy_set_header Origin $delta_proxy_origin;` in every HTTPS `location` that proxies to DELTA |
+| Conditions | `{HTTPS}` = `^on$`, `{HTTP_HOST}` = `^<host>$`, `{HTTP_ORIGIN}` = `^https://<host>$` (all anchored, the host regex-escaped) | Map key `"$scheme\|$host\|$http_origin"` against `~*^https\|<host>\|https://<host>$` |
+| Action | Set server variable `HTTP_ORIGIN` = `http://<host>`, action `None` (rule evaluation continues to the proxy rule) | The map value replaces the forwarded `Origin` header; `default $http_origin` passes everything else through |
+| Prerequisites | `HTTP_ORIGIN` in the machine-wide `allowedServerVariables` (next to the X-Forwarded variables; site-level declaration fails with 500.52), and ARR `preserveHostHeader=True` (without the original Host the rule cannot help) | `proxy_set_header Host $host;` (the templates already set it) |
+| Validated | Windows Server 2022 test environment, IIS 10 + ARR 3.0 with TLS, installer v1.0.15 baseline, official 0.3.4. The installer's in-place repair of a customised v1.0.15 site passed every acceptance check: admin and regular-user logins through HTTPS in both request modes, wrong passwords reaching authentication, negative origin cases (cross-site, suffix and subdomain lookalikes, `null`, explicit port, forged Host), custom rules and bindings kept, backup, rollback on a failed write, repeated runs unchanged, HTTPS-only including a TLS-offload request, and an HTTPS binding round trip that restores the file byte for byte, also for a file with mixed line endings | nginx 1.29.2 for Windows with TLS in the same environment, IIS stopped. The installer's in-place repair of a v1.0.15 `delta.conf` with custom additions passed every acceptance check (35 of 35): admin and regular-user logins through HTTPS in both request modes, the same negative origin cases, `nginx -t` and reload, backup, rollback on a failed write, repeated runs unchanged, custom location and header kept, and the port-80 redirect |
+
+Known limits, by design:
+- The site must have exactly one public host name. Reaching it by IP address or under a second name is not covered, and such requests keep failing.
+- If the host name changes, the rule must change with it. setup-iis.ps1, setup-nginx.ps1 and setup.ps1 all regenerate or update it from the configured name.
+- An `Origin` of `http://<host>` is accepted with or without the rule: the application rebuilds that origin itself. A browser sends it only for a page served over plain HTTP from the same host. Serving HTTPS only closes that path; see [§Proxy topology and HTTPS-only](#proxy-topology-and-https-only-installer-v1016). HSTS would be the follow-up, and is not part of this release.
+
+**How the installer applies it.**
+- **Fresh configuration:** `templates\iis\web.config` and `templates\nginx\delta-https.conf` carry the rule, filled in from the configured website domain. setup-iis.ps1's ARR phase permits `HTTP_ORIGIN` along with the X-Forwarded variables. The plain-HTTP NGINX template needs no rule.
+- **Existing configuration (setup.ps1):** after every install, update or reinstall run, and once it has registered the deployment, setup.ps1 detects the front ends that send traffic to this DELTA (`Invoke-DeltaReverseProxyOriginRepair`, `lib\DeltaReverseProxy.Origin.ps1`):
+  - IIS: every site whose root `web.config` holds a rewrite rule targeting `localhost`, `127.0.0.1` or `[::1]` on DELTA's `PORT`.
+  - NGINX: the installer's own `C:\nginx\conf\conf.d\delta.conf`, identified by its template marker.
+
+  For each recognised configuration it first classifies the topology ([§Proxy topology and HTTPS-only](#proxy-topology-and-https-only-installer-v1016)) and stops for that configuration if the topology is not one it can handle. Otherwise it changes **only the origin rule and, for IIS where it applies, the HTTPS-only rule**, using the steps below. A proxy problem never undoes the DELTA deployment and never stops setup; it is reported in a "Reverse Proxy Login Compatibility" section.
+  1. **Back up.** The file is copied to `<AppRoot>-backups\proxy-origin-<timestamp>\`, with a `RESTORE.txt`. The copy goes outside every web root and outside `conf.d`, where NGINX would load a `*.conf` copy. `applicationHost.config` is copied too when the allow-list must change.
+  2. **Edit in place.** The IIS rule is inserted through the XML document model, or replaced where it is outdated or misplaced. The NGINX map and header are inserted at parsed positions. Every other rule, map, location, header, comment and binding is kept, along with line endings, indentation, the XML declaration and a byte-order mark.
+  3. **Validate.** The file must re-read as current. For IIS, IIS itself must report the rule ahead of the proxy rule, and `HTTP_ORIGIN` must read back as permitted. For NGINX, `nginx -t` must pass, and a running NGINX is reloaded and must still be running.
+  4. **Roll back** on any failure. The file is restored byte for byte, an `HTTP_ORIGIN` entry added by the run is removed, and a running NGINX is reloaded onto the restored file.
+
+  The same check runs, asked rather than automatic, when the management menu opens (`setup.ps1` → M). doctor.ps1 and setup-iis.ps1 report a missing rule and offer the same targeted repair. They regenerate `web.config` only when the proxy rule itself is broken, as before.
+- **Not changed automatically (reported with the reason):**
+  - proxy rules at server level (`globalRules`) or in `applicationHost.config` `<location>` sections;
+  - a proxy rule inside a `<location>` element, or rules loaded through `configSource`;
+  - more than one rule proxying to DELTA;
+  - another rule that already sets `HTTP_ORIGIN`, or a custom `Origin` header in NGINX;
+  - a site with no host name, or more than one host name, in its bindings;
+  - a host name that is not a plain DNS name or IPv4 address;
+  - ARR `preserveHostHeader=False`: it is a server-wide setting, so setup.ps1 leaves it to setup-iis.ps1;
+  - NGINX: more than one TLS server block, a `server_name` that is not one exact host, a DELTA `location` that relies on inherited `proxy_set_header` directives (adding one there would drop them), any other NGINX file that proxies to DELTA, or a `delta.conf` without the template marker.
+
+  Nothing in these cases is modified. The report names the file and the reason, and the rule above is the manual fix.
+
+### Proxy topology and HTTPS-only (installer v1.0.16)
+
+Before changing a recognised configuration, setup.ps1 (and setup-iis.ps1 after it configures a certificate) classifies how TLS reaches DELTA. Two inputs are used: the proxy's own configuration (IIS bindings and certificate store, or NGINX server blocks) and `PUBLIC_URL` from DELTA's `.env`. Nothing is probed on the network.
+
+| Topology | Recognised by | Origin rule | HTTPS-only |
+|---|---|---|---|
+| **TLS at the proxy** (browsers, or a front end that re-encrypts, connect to IIS/NGINX over HTTPS) | IIS: an `https` binding that serves the site's host and whose certificate is present in the machine store. NGINX: a TLS server block for the host | added or updated | **IIS:** rule `DELTA HTTPS only`, added only when the site also has an `http` binding for that host and no existing rule already redirects to `https://`. **NGINX:** the HTTPS template's port 80 server already returns 301. An existing `delta.conf` whose port 80 server proxies instead is reported, not changed |
+| **Plain HTTP only** | No TLS at the proxy, and `PUBLIC_URL` is not `https://<host>` | added (inert until HTTPS exists) | none: there is nothing to redirect to |
+| **TLS terminated upstream** (a WAF or load balancer decrypts and forwards plain HTTP) | No TLS at the proxy for the host, but `PUBLIC_URL` is `https://<host>` | **stop**: nothing is changed and the configuration is reported | none: redirecting there would loop |
+| **Ambiguous** | An `https` binding whose certificate is missing from the store, a site with zero or several host names, or any layout listed under "Not changed automatically" | **stop**: nothing is changed and the configuration is reported | none |
+
+Why "TLS terminated upstream" stops: the proxy cannot see the upstream TLS, so the origin rule's HTTPS condition never matches. Logins through that path keep failing until the front end forwards over HTTPS (re-encrypts) to the proxy. Then the configuration becomes "TLS at the proxy" and is handled automatically. Rewriting `Origin` based on a forwarded header instead would widen the validated rule, so it is left to a deliberate, separate decision.
+
+The IIS HTTPS-only rule, placed first in `<rules>`:
+
+```xml
+<rule name="DELTA HTTPS only" stopProcessing="true">
+    <match url="(.*)" />
+    <conditions logicalGrouping="MatchAll" trackAllCaptures="false">
+        <add input="{HTTPS}" pattern="^off$" />
+        <add input="{HTTP_HOST}" pattern="^delta\.example\.org$" />
+        <add input="{HTTP_X_FORWARDED_PROTO}" pattern="^https$" negate="true" />
+    </conditions>
+    <action type="Redirect" url="https://delta.example.org/{R:1}" appendQueryString="true" redirectType="Permanent" />
+</rule>
+```
+
+- It redirects only plain-HTTP requests for exactly the public host. Requests for other hosts on a shared binding are untouched.
+- The `X-Forwarded-Proto: https` exclusion keeps a TLS-offloading front end from looping. Such requests are served rather than redirected, and they still cannot log in (see above).
+- A client that sends the header itself only avoids its own redirect. It gains nothing it could not get from plain HTTP.
+- The redirect is permanent (301), as in the NGINX template.
+- If a site later loses its HTTPS binding or certificate, the next setup.ps1 run removes `DELTA HTTPS only`, so the site never redirects to an HTTPS endpoint that no longer exists.
+- NGINX: the HTTPS template's port 80 server redirects unconditionally (released behaviour, unchanged). A front end that terminates TLS must forward to port 443, re-encrypting, which the origin rule needs anyway; otherwise it loops on port 80.
+
+### Compatibility and retirement (the origin rule is temporary)
+
+The origin rule works around a property of the official runtime: React Router 8 with `allowedActionOrigins` empty and no proxy trust. It is not meant to stay. A future DELTA may set allowed origins or honour `X-Forwarded-Proto`. **On a runtime that honours `X-Forwarded-Proto`, the rule becomes harmful.** That runtime rebuilds `https://<host>`, the rule still rewrites the browser's origin to `http://<host>`, and every login would fail again. So the rule must disappear at the moment the runtime changes, and only then.
+
+**Compatibility, as validated:**
+
+| Runtime | Needs the origin rule behind an HTTPS proxy |
+|---|---|
+| DELTA 0.3.2 and earlier (React Router 7) | No (the problem began with 0.3.3); the rule is harmless there |
+| DELTA 0.3.3, 0.3.4 (React Router 8, official builds) | **Yes**: verified for 0.3.4 by reproduction and fix, and for 0.3.3 from production logs |
+| Later releases | Not assumed. Decided per deployment by the runtime check below, never by version number |
+
+**Installer-managed identities.** Only these are ever added, updated or removed:
+- IIS: the rules named `DELTA Origin (fixed public origin)` and `DELTA HTTPS only`.
+- NGINX: the `map` that defines `$delta_proxy_origin`, every `proxy_set_header Origin $delta_proxy_origin;`, and the marker comments directly above them, whose first line names `DELTA Origin (fixed public origin)`.
+
+Anything else, including a rule an administrator changed, is never removed.
+
+**Runtime check (behaviour, not version).** Whenever setup.ps1 evaluates the proxies (after every install or update, and from the management menu), it sends one dummy login POST (`/en/user/login.data`) to DELTA on localhost. The POST carries exactly the headers a proxy forwards (`Host`, `X-Forwarded-Proto: https`, `X-Forwarded-Host`, `X-Forwarded-Port`) and `Origin: https://<host>`, without the rewrite. It has no valid credentials and no CSRF token, so it can never sign anyone in or create a session.
+- **Origin refusal (rejected):** the runtime still needs the rule (today's runtimes). The check uses the single-fetch `.data` request, which a refusal answers with status 400 and a sanitized server error. Any other server error is read the same way, so the outcome stays on the safe side. The rule is added or kept as described above.
+- **CSRF or credential error (accepted):** the origin check passed on its own, so the runtime handles the proxy. The rule is **not added**, and an existing installer-managed rule is **retired**.
+- **No usable answer (DELTA stopped, an error):** nothing about the rule is changed, and the validated behaviour stays in place.
+
+Each rejected check leaves one "origin does not match" line in DELTA's error log. That is expected.
+
+**Retirement procedure (reversible).** It is automatic after an approved install or update, asked first from the management menu, and report-only in Check mode.
+1. Back up the file (`<AppRoot>-backups\proxy-origin-<timestamp>\…before-retirement`, with `RESTORE.txt`). Backups are never deleted.
+2. Remove only the exact installer-managed rule. A changed rule is refused and reported.
+3. Validate:
+   - the file re-reads without the rule;
+   - IIS no longer reports it, or for NGINX `nginx -t` passes and the reload leaves it running;
+   - **a login POST through the proxy over HTTPS passes the origin check without the rule.** This is the same dummy POST, sent to the local proxy for the public host.
+4. On any failure, restore the file byte for byte (and reload NGINX), and re-check and report the login path. A stopped NGINX is not retired, because the login path could not be validated.
+
+The `DELTA HTTPS only` rule and the `HTTP_ORIGIN` allow-list entry stay: HTTPS-only is not part of the workaround, and the allow-list entry is harmless on its own. To restore a retired rule by hand, use the backup and `RESTORE.txt`, or run setup.ps1 on a runtime that needs it again.
+
+**Templates.** They keep the rule until an installer release is validated against a runtime that no longer needs it. A fresh configuration on such a runtime would be corrected by the next setup.ps1 or setup-iis.ps1 run through the same check and retirement. Removing the rule from the templates is then a deliberate installer change, made with the version that proves it, not a guess.
+
+**Upstream.** The lasting fix belongs in DELTA itself: configurable `allowedActionOrigins`, or honouring `X-Forwarded-Proto`. The runtime check detects either, without a release-specific switch.
 
 ## Current limitations (as assessed)
 

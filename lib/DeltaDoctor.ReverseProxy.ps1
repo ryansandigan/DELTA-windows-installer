@@ -131,10 +131,14 @@ function Get-DeltaIisReverseProxyProviderState {
     $websiteChecks = Get-DeltaDoctorWebsiteChecks -ExpectedBackendPort $expectedPort
 
     $managedByDelta = [bool]$websiteChecks.ManagedSite
-    $configurationHealthy = if (-not $managedByDelta) { $null } else { -not $websiteChecks.NeedsRepair }
+    # Installer v1.0.16: a missing or outdated login origin rule
+    # (OriginRuleNeedsRepair) is a configuration fault too - HTTPS logins
+    # fail without it - even though its repair is the targeted in-place one.
+    $originRuleNeedsRepair = ($websiteChecks.PSObject.Properties.Name -contains 'OriginRuleNeedsRepair') -and $websiteChecks.OriginRuleNeedsRepair
+    $configurationHealthy = if (-not $managedByDelta) { $null } else { -not ($websiteChecks.NeedsRepair -or $originRuleNeedsRepair) }
 
     $detail = $null
-    if ($managedByDelta -and $websiteChecks.NeedsRepair) {
+    if ($managedByDelta -and ($websiteChecks.NeedsRepair -or $originRuleNeedsRepair)) {
         $failingLabels = @($websiteChecks.Checks | Where-Object { -not $_.Passed -and $_.Severity -eq 'Error' } | ForEach-Object { $_.Label })
         $detail = $failingLabels -join '; '
     }
@@ -221,6 +225,19 @@ function Get-DeltaNginxReverseProxyProviderState {
         }
         else {
             $configurationHealthy = $true
+            # Installer v1.0.16: an HTTPS vhost needs the login origin rule
+            # (lib\DeltaReverseProxy.Origin.ps1); plain HTTP does not.
+            if ($portInfo.Valid) {
+                $originAnalysis = Get-DeltaNginxOriginAnalysis -Content (Get-Content -LiteralPath $Script:DeltaVHostConfigPath -Raw) -BackendPort $portInfo.Port
+                if ($originAnalysis.State -in @('Missing', 'Stale')) {
+                    $configurationHealthy = $false
+                    $detail = 'delta.conf lacks the current login origin rule, so HTTPS logins are refused. Run setup.ps1 to repair it in place.'
+                }
+                elseif ($originAnalysis.State -eq 'Unsupported') {
+                    $configurationHealthy = $false
+                    $detail = "The login origin rule cannot be added automatically: $($originAnalysis.Reason)"
+                }
+            }
         }
     }
 
