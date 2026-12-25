@@ -487,6 +487,23 @@ try {
     Assert-Equal -Name 'G. NODE_URL matches NODE_VERSION' -Expected "https://nodejs.org/dist/v$($cfg.NODE_VERSION)/node-v$($cfg.NODE_VERSION)-x64.msi" -Actual $cfg.NODE_URL
     Assert-Equal -Name 'G. DELTA_VERSION (.env.installer) is in sync with DeltaInstaller.Version.ps1' -Expected $Script:DeltaInstallerVersion -Actual $cfg.DELTA_VERSION
 
+    # The shipped baseline, against what servers may already run: the previous
+    # baseline is offered the upgrade, and every newer installation (24.x or a
+    # newer major) is kept - never downgraded.
+    $shipped = ConvertTo-DeltaNodeVersion $cfg.NODE_VERSION
+    Assert-True -Name 'G. shipped baseline is a 24.x release' -Condition ($shipped.Major -eq 24)
+    $realCases = @(
+        @{ Ver = '24.22.3';                                                   Class = 'Outdated';   Action = 'OfferUpgrade' }
+        @{ Ver = $cfg.NODE_VERSION;                                           Class = 'Current';    Action = 'Keep' }
+        @{ Ver = "24.$($shipped.Version.Minor).$($shipped.Version.Build + 1)"; Class = 'Newer';      Action = 'Keep' }
+        @{ Ver = "24.$($shipped.Version.Minor + 1).0";                  Class = 'Newer';      Action = 'Keep' }
+        @{ Ver = '26.15.1';                                                   Class = 'NewerMajor'; Action = 'Keep' }
+    )
+    foreach ($c in $realCases) {
+        $a = Get-DeltaNodeRuntimeAssessment -BaselineVersion $cfg.NODE_VERSION -NodeFound $true -DetectedVersion $c.Ver
+        Assert-Equal -Name "G. shipped baseline $($cfg.NODE_VERSION): installed $($c.Ver) -> $($c.Class), $($c.Action)" -Expected "$($c.Class) $($c.Action)" -Actual "$($a.Classification) $($a.Action)"
+    }
+
     $cachedMsi = Join-Path -Path $Script:ProjectRoot -ChildPath "installers\$($cfg.NODE_INSTALLER)"
     if (Test-Path -LiteralPath $cachedMsi) {
         Assert-True -Name 'G. NODE_SHA256 matches the cached official MSI' -Condition (Test-DeltaFileSha256 -Path $cachedMsi -ExpectedSha256 $cfg.NODE_SHA256)

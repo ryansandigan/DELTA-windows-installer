@@ -11,7 +11,7 @@
 | Requirement | Notes |
 |---|---|
 | Windows Server 2022 | x64 |
-| Node.js 24.x (Windows x64 build) | The artifact pins no version (see [06 #10](06-deployment-risks.md#node-version-unpinned)). The installer ships a recommended security baseline (`NODE_VERSION` in `.env.installer`, currently 24.22.3) — a minimum to recommend, not an exact version to enforce. See [§Node.js version policy](#nodejs-version-policy). |
+| Node.js 24.x (Windows x64 build) | The artifact pins no version (see [06 #10](06-deployment-risks.md#node-version-unpinned)). The installer ships a recommended security baseline (`NODE_VERSION` in `.env.installer`, currently 24.24.0) — a minimum to recommend, not an exact version to enforce. See [§Node.js version policy](#nodejs-version-policy). |
 | PostgreSQL for Windows | The EDB distribution is the standard choice; ships a Stack Builder companion tool for extensions. `setup.ps1`'s `Install-PostgreSql` function (Phase 2A) now automates this step — see [§Automated installer status](#automated-installer-status). |
 | PostGIS extension for that PostgreSQL install | Installed via Stack Builder, **before** running database initialization — see [06 #6](06-deployment-risks.md#postgis-installation). `CREATE EXTENSION` cannot install PostGIS itself. Not yet automated (Phase 2B, planned) — see [§Automated installer status](#automated-installer-status). |
 | Nginx for Windows | Any recent stable release; used purely as a reverse proxy, no Windows-specific module requirements. |

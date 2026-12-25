@@ -91,7 +91,7 @@ Legend: ✅ Completed · 🔶 In progress · ⬜ Planned
 
 **Status:** ✅ Completed
 
-**Objective:** Automate installation and validation of Node.js and npm, idempotently, against a recommended security baseline (currently v24.22.3; see [02 §Node.js version policy](02-windows-installation.md#nodejs-version-policy)).
+**Objective:** Automate installation and validation of Node.js and npm, idempotently, against a recommended security baseline (currently v24.24.0; see [02 §Node.js version policy](02-windows-installation.md#nodejs-version-policy)).
 
 **Dependencies:** None — first phase.
 

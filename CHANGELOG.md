@@ -38,6 +38,13 @@ All notable changes to the DELTA Windows Installer will be documented in this fi
   - See `docs\02-windows-installation.md`, "Compatibility and retirement".
 - `tools\test-delta-reverse-proxy-origin.ps1` covers the rule's patterns, the in-place edits of `web.config` and `delta.conf` (including the v1.0.15 layouts and custom configurations), the templates, and backup and rollback.
 
+### Security
+
+- The recommended Node.js baseline is now **24.24.0**, the 24.x LTS ("Krypton") release of the Node.js December 9, 2026 security releases (highest severity on the 24.x line: HIGH). It was 24.22.3.
+  - An older Node.js is offered the upgrade, as before. An installed Node.js that is equal to or newer than 24.24.0, including a newer major, is kept and never downgraded.
+  - The MSI digest comes from the release's signed `SHASUMS256.txt`, and setup still verifies it before running the MSI.
+  - The critical `JSON.parse` advisory of December 2026 affects Node.js 26 only. Node.js 24 is not affected.
+
 ## [1.0.15]
 
 Adds support for DELTA v0.3.4 and fixes the PostGIS download URL.
