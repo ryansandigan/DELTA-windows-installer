@@ -2,25 +2,23 @@
 
 All notable changes to the DELTA Windows Installer will be documented in this file.
 
-## [1.0.16] - candidate, not released
+## [1.0.16]
 
-Fixes signing in to DELTA through an HTTPS reverse proxy (IIS or NGINX), updates the recommended Node.js version to 24.24.0, and gives each installation its own session secret.
+Improves HTTPS login compatibility with IIS and NGINX, enhances session security, and updates Node.js to v24.24.0.
 
-### Updating an Existing Installation
+## Updating an Existing Installation
 
-1. Download `DELTA-windows-installer-1.0.16.zip` from the Assets section below.
+1. Download **DELTA-windows-installer-1.0.16.zip** from the Assets section below.
 2. Right-click the downloaded ZIP file and select **Properties**.
-3. Under the **General** tab, select **Unblock** (if available), then click **Apply** and **OK**.
+3. Under the General tab, select **Unblock** (if available), then click **Apply** and **OK**.
 4. Extract the ZIP file to your preferred location.
-5. Open PowerShell as Administrator.
+5. Open **PowerShell as Administrator**.
 6. Navigate to the extracted installer folder.
 7. Run `.\setup.ps1`.
 8. Review the detected installation and confirm the proposed update.
 9. Follow the on-screen instructions until the update is complete.
 
 **Note:** Unblock the ZIP file before extracting it to avoid potential Windows restrictions when running the PowerShell scripts. Only unblock files downloaded from the official release page and follow your organization's PowerShell execution policies.
-
-After the update, users may need to sign in to DELTA again once.
 
 ## [1.0.15]
 
