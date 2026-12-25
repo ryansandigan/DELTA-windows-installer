@@ -2034,6 +2034,137 @@ function Update-ManagedEnvironmentLines {
 }
 
 # ---------------------------------------------------------------------------
+# SESSION_SECRET (installer v1.0.16)
+#
+# DELTA signs its session cookies with SESSION_SECRET, so a value anyone else
+# knows lets them forge those cookies. A fresh install therefore gets a newly
+# generated secret, and an update replaces a secret that is missing, empty,
+# the installer placeholder, or a value that has been published. An
+# operator's own value is never changed. The values themselves are never
+# printed, logged or returned: only a status and a length.
+# ---------------------------------------------------------------------------
+
+# SHA-256 (UTF-8, lowercase hex) of SESSION_SECRET values that have been
+# published. The values are deliberately not written here.
+#   - the example in .env.example from installer v1.0.0 to v1.0.15;
+#   - DELTA's development default ("not-random-dev-secret"), which the
+#     official release artifacts' dts_shared_binary\.env also carries.
+$Script:DeltaKnownPublicSessionSecretDigests = @(
+    '02f823ce27f3bc02e71f65dffc9c42ddd5c2c7eb6300fe93d664c68e81777426'
+    '7034b811d9ef989f8c563cbe924e22dfd07a56ea75cfa2ab76fbc21085f920d3'
+)
+# The placeholder .env.example now carries; never a usable secret.
+$Script:DeltaSessionSecretPlaceholder = '__GENERATED_BY_INSTALLER__'
+# Shorter operator values are kept, with a warning.
+$Script:DeltaSessionSecretMinimumLength = 32
+
+function Get-DeltaSessionSecretAssessment {
+    <#
+      Pure. Classifies the EFFECTIVE SESSION_SECRET of a set of .env lines
+      without returning the value: the last assignment wins, as dotenv
+      reads the file. Values are parsed exactly as Get-EnvFileValue parses
+      them (quoted, unquoted, trailing comment), and keys are matched
+      case-insensitively, as Update-ManagedEnvironmentLines matches them
+      when it rewrites the line.
+
+        Status          NeedsNewSecret  Meaning
+        Missing         yes             no SESSION_SECRET line at all
+        Empty           yes             present but blank
+        Placeholder     yes             the .env.example placeholder
+        KnownPublic     yes             a published value (SHA-256 match)
+        Custom          no              anything else - kept exactly;
+                                        Weak when shorter than the minimum
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$SourceLines)
+
+    $value = $null
+    $occurrences = 0
+    foreach ($line in @($SourceLines)) {
+        if ($null -eq $line) { continue }
+        $trimmedLine = $line.Trim()
+        if (-not $trimmedLine -or $trimmedLine.StartsWith('#')) { continue }
+        $separatorIndex = $trimmedLine.IndexOf('=')
+        if ($separatorIndex -lt 0) { continue }
+        if ($trimmedLine.Substring(0, $separatorIndex).Trim() -ne 'SESSION_SECRET') { continue }
+
+        $occurrences++
+        $raw = $trimmedLine.Substring($separatorIndex + 1).Trim()
+        if ($raw.Length -ge 2 -and ($raw[0] -eq '"' -or $raw[0] -eq "'")) {
+            $closingQuoteIndex = $raw.IndexOf($raw[0], 1)
+            if ($closingQuoteIndex -gt 0) { $raw = $raw.Substring(1, $closingQuoteIndex - 1) }
+        }
+        else {
+            $commentMatch = [regex]::Match($raw, '\s#')
+            if ($commentMatch.Success) { $raw = $raw.Substring(0, $commentMatch.Index).TrimEnd() }
+        }
+        $value = $raw
+    }
+
+    $status = 'Custom'
+    if ($occurrences -eq 0) { $status = 'Missing' }
+    elseif ([string]::IsNullOrWhiteSpace($value)) { $status = 'Empty' }
+    elseif ($value -eq $Script:DeltaSessionSecretPlaceholder) { $status = 'Placeholder' }
+    else {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $digest = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))) -replace '-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        if ($Script:DeltaKnownPublicSessionSecretDigests -contains $digest) { $status = 'KnownPublic' }
+    }
+
+    $length = if ($null -eq $value) { 0 } else { $value.Length }
+    $value = $null
+    return [pscustomobject]@{
+        Status         = $status
+        NeedsNewSecret = ($status -ne 'Custom')
+        Weak           = ($status -eq 'Custom' -and $length -lt $Script:DeltaSessionSecretMinimumLength)
+        Length         = $length
+        Occurrences    = $occurrences
+        Reason         = switch ($status) {
+            'Missing'     { 'not set' }
+            'Empty'       { 'empty' }
+            'Placeholder' { 'the installer placeholder' }
+            'KnownPublic' { 'a published value (the former .env.example example or the DELTA development default)' }
+            default       { 'an operator value' }
+        }
+    }
+}
+
+function New-DeltaSessionSecret {
+    <#
+      48 random bytes from the operating system's CSPRNG, base64url-encoded
+      without padding: 64 characters from [A-Za-z0-9_-], safe in any .env
+      quoting. Returned to the caller only; never printed.
+    #>
+    $bytes = New-Object byte[] 48
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) }
+    finally { $rng.Dispose() }
+    try { return ([Convert]::ToBase64String($bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+    finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+}
+
+function Protect-DeltaEnvironmentFiles {
+    <#
+      Restricts every .env-family file directly in $Directory (.env and its
+      .env.bak-* copies) with Protect-DeltaSecretFile. Used for the copies a
+      pre-deployment runtime backup makes and for a .env an automatic restore
+      puts back: robocopy copies data, attributes and timestamps but not the
+      ACL, so those copies would otherwise inherit the folder's broader
+      permissions. $ReadAccounts get Read on .env only (the DELTA service
+      account reads it at start). Non-fatal, like Protect-DeltaSecretFile.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [string[]]$ReadAccounts = @()
+    )
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq '.env' -or $_.Name -like '.env.bak-*' })) {
+        if ($file.Name -eq '.env') { Protect-DeltaSecretFile -Path $file.FullName -ReadAccounts $ReadAccounts }
+        else { Protect-DeltaSecretFile -Path $file.FullName }
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Session PATH refresh
 # ---------------------------------------------------------------------------
 

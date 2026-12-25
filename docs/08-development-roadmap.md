@@ -280,7 +280,7 @@ Legend: ✅ Completed · 🔶 In progress · ⬜ Planned
 **Work items:**
 
 - [ ] `.env` generation from a template + collected values (`DATABASE_URL`, `PUBLIC_URL`, `NODE_ENV=production`, `HOSTNAME`, etc.)
-- [ ] Secret generation for `SESSION_SECRET` (cryptographically random, not a placeholder left for the operator to forget to change) — reuse the `SecureString` handling pattern established in Phase 2A rather than reinventing it
+- [x] Secret generation for `SESSION_SECRET` (cryptographically random, not a placeholder left for the operator to forget to change) — reuse the `SecureString` handling pattern established in Phase 2A rather than reinventing it. Done in installer v1.0.16: generated on a fresh install, and a missing, placeholder or published value is replaced on update; see [02 §Environment variables](02-windows-installation.md#environment-variables)
 - [ ] Validation — confirm required variables are non-empty and well-formed (e.g. `PUBLIC_URL` is a valid `https://` URL) before Phase 5 starts the service against them
 - [ ] Configuration verification against the application's own startup checks, if any are observable (the app performs internal config validation on boot — confirm zero errors, not just that the process stays alive)
 

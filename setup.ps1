@@ -367,6 +367,11 @@ $Script:DeltaIsFreshInstallation = $true
 # choice.
 $Script:DeltaSkipManagedInstanceRestart = $false
 
+# What New-DeltaEnvironmentFile did with SESSION_SECRET this run - Generated,
+# Replaced or Kept - and why, for the completion screen. Never the value.
+$Script:DeltaSessionSecretAction = $null
+$Script:DeltaSessionSecretReason = $null
+
 # ---------------------------------------------------------------------------
 # Generic helpers
 #
@@ -2406,6 +2411,13 @@ function Show-InstallationSummary {
     )
 
     Show-DeltaDeploymentFacts
+
+    # Installer v1.0.16: a replaced SESSION_SECRET signs everyone out once.
+    if ((Get-Variable -Name DeltaSessionSecretAction -Scope Script -ValueOnly -ErrorAction SilentlyContinue) -eq 'Replaced') {
+        Write-Host ''
+        Write-Host "Sign-in notice: SESSION_SECRET was $($Script:DeltaSessionSecretReason) and was replaced with a new random secret." -ForegroundColor Yellow
+        Write-Host "$(if ($Activated) { 'DELTA is running with it now:' } else { 'Once DELTA is started with it:' }) everyone must sign in again. No data was changed by this." -ForegroundColor Yellow
+    }
 
     if ($Script:DeltaIsFreshInstallation) {
         Show-FreshInstallationSummary -DeltaHome $DeltaHome -EnvPath $EnvPath -StartBatPath $StartBatPath -Port $Port -Activated $Activated
@@ -4873,9 +4885,44 @@ function New-DeltaEnvironmentFile {
         DATABASE_URL = $DatabaseUrl
     }
 
+    # SESSION_SECRET (installer v1.0.16): generated for a new configuration,
+    # and replaced in an existing one only when it is missing, empty, the
+    # placeholder or a published value - see Get-DeltaSessionSecretAssessment.
+    # An operator's own value is never touched. Written in this same managed
+    # write, after the .env backup above, inside the install/update the
+    # operator approved; the value is never printed.
+    $sessionSecret = Get-DeltaSessionSecretAssessment -SourceLines $sourceLines
+    $Script:DeltaSessionSecretAction = 'Kept'
+    $Script:DeltaSessionSecretReason = $sessionSecret.Reason
+    if ($sessionSecret.NeedsNewSecret) {
+        $managedValues['SESSION_SECRET'] = New-DeltaSessionSecret
+        # A secret DELTA was already running with is being replaced whenever a
+        # .env existed before this write; otherwise this is a new configuration.
+        $Script:DeltaSessionSecretAction = if ($targetExists) { 'Replaced' } else { 'Generated' }
+    }
+
     $updatedLines = Update-ManagedEnvironmentLines -SourceLines $sourceLines -ManagedValues $managedValues
+    if ($managedValues.Contains('SESSION_SECRET')) { $managedValues['SESSION_SECRET'] = $null }
 
     Set-Content -LiteralPath $envTargetPath -Value $updatedLines -Encoding utf8
+    $updatedLines = $null
+
+    switch ($Script:DeltaSessionSecretAction) {
+        'Generated' { Write-Detail 'SESSION_SECRET: generated (random, 64 characters; not shown).' }
+        'Replaced' {
+            Write-Host ''
+            Write-Host "SESSION_SECRET was $($Script:DeltaSessionSecretReason) and has been replaced with a newly generated random secret (not shown)." -ForegroundColor Yellow
+            Write-Host 'Everyone signed in to DELTA is signed out once and must sign in again when DELTA restarts.' -ForegroundColor Yellow
+            Write-Host 'The previous .env is in the backup listed above; nothing else changes.' -ForegroundColor Yellow
+            Write-Host ''
+        }
+        default {
+            if ($sessionSecret.Weak) {
+                Write-Host "WARNING: SESSION_SECRET is shorter than $($Script:DeltaSessionSecretMinimumLength) characters. It was kept unchanged (it is an operator value); a long random value is recommended." -ForegroundColor Yellow
+            }
+            else { Write-Detail 'SESSION_SECRET: operator value kept unchanged.' }
+        }
+    }
 
     # .env holds DATABASE_URL (with the database password), SESSION_SECRET,
     # and SMTP_PASS. A freshly-created file inherits the application
@@ -7012,6 +7059,9 @@ function New-DeltaDeploymentBackup {
         }
         if ($Script:DeltaDeploymentState) { $Script:DeltaDeploymentState.RuntimeBackup = $runtimeBackup }
         Write-Success '    Runtime backup verified.'
+        # The copy of .env (and its .env.bak-* files) holds DATABASE_URL and
+        # SESSION_SECRET; robocopy does not copy ACLs, so it is restricted here.
+        Protect-DeltaEnvironmentFiles -Directory $runtimeBackup
     }
 
     if ($needDatabase) {
@@ -7346,6 +7396,11 @@ function Invoke-DeltaFailureRecovery {
                 if ($state.FilesReplaced -and (Test-DeltaServiceInstalled)) { $null = Stop-DeltaWindowsService }
                 Stop-RunningDeltaInstance -DeltaRuntimeRoot $Script:DeltaRuntimeRoot
                 Restore-DeltaRuntimeFiles -BackupPath $state.RuntimeBackup -AppRoot $Script:DeltaRuntimeRoot
+                # The restored .env is exactly the previous one (previous
+                # SESSION_SECRET included), but robocopy does not restore its
+                # ACL: restrict it again, with Read for the service account
+                # that starts DELTA from it.
+                Protect-DeltaEnvironmentFiles -Directory $Script:DeltaRuntimeRoot -ReadAccounts $(if (Test-DeltaServiceInstalled) { @($Script:DeltaServiceAccount) } else { @() })
                 $state.RestoredLaunchMode = Restore-DeltaServiceLaunchMode -BackupPath $state.RuntimeBackup -AppRoot $Script:DeltaRuntimeRoot
                 $state.RuntimeRestored = $true
                 Write-Success '    Previous application files restored and verified.'

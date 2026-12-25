@@ -40,6 +40,13 @@ All notable changes to the DELTA Windows Installer will be documented in this fi
 
 ### Security
 
+- `SESSION_SECRET` is now unique to each installation. Until v1.0.15 a fresh installation copied the example value from `.env.example`.
+  - A fresh installation gets a newly generated secret: 48 random bytes from the operating system's cryptographic random generator, base64url-encoded. `.env.example` now carries only a placeholder.
+  - An update replaces the secret only when it is missing, empty, the placeholder, or a value that was published: the former `.env.example` example or DELTA's development default. An operator's own value is never changed. A value shorter than 32 characters is kept, with a warning.
+  - After a replacement everyone signed in to DELTA must sign in again once. Setup says so during the run and on the completion screen. No data is changed.
+  - The secret is never shown or logged. The `.env` is backed up first, and a failed update that restores the previous application files restores the previous `.env` with them.
+  - The copies of `.env` inside the pre-deployment backup, and a `.env` put back by an automatic restore, are now restricted to Administrators and SYSTEM, like `.env` itself.
+  - `tools\test-delta-session-secret.ps1` covers detection, generation, fresh install, update, idempotency, Recreate, the backup, the permissions, and that no secret reaches the console.
 - The recommended Node.js baseline is now **24.24.0**, the 24.x LTS ("Krypton") release of the Node.js December 9, 2026 security releases (highest severity on the 24.x line: HIGH). It was 24.22.3.
   - An older Node.js is offered the upgrade, as before. An installed Node.js that is equal to or newer than 24.24.0, including a newer major, is kept and never downgraded.
   - The MSI digest comes from the release's signed `SHASUMS256.txt`, and setup still verifies it before running the MSI.
