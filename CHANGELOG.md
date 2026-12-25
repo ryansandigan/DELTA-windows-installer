@@ -4,53 +4,23 @@ All notable changes to the DELTA Windows Installer will be documented in this fi
 
 ## [1.0.16] - candidate, not released
 
-### Fixed
+Fixes signing in to DELTA through an HTTPS reverse proxy (IIS or NGINX), updates the recommended Node.js version to 24.24.0, and gives each installation its own session secret.
 
-- Logins through an HTTPS reverse proxy (IIS or NGINX) failed with HTTP 400 "Bad Request" on DELTA 0.3.3 and later.
-  - DELTA's form protection compares the browser's `Origin` header with the plain-HTTP address the application sees behind the proxy, so every login and form submission through HTTPS was refused before the credentials were checked.
-  - Direct access on the server (`http://localhost:<PORT>`) was not affected.
-  - The cause is in the official DELTA builds from 0.3.3 on, not in a particular installer version.
+### Updating an Existing Installation
 
-### Added
+1. Download `DELTA-windows-installer-1.0.16.zip` from the Assets section below.
+2. Right-click the downloaded ZIP file and select **Properties**.
+3. Under the **General** tab, select **Unblock** (if available), then click **Apply** and **OK**.
+4. Extract the ZIP file to your preferred location.
+5. Open PowerShell as Administrator.
+6. Navigate to the extracted installer folder.
+7. Run `.\setup.ps1`.
+8. Review the detected installation and confirm the proposed update.
+9. Follow the on-screen instructions until the update is complete.
 
-- The reverse-proxy origin rule. The proxy rewrites the `Origin` header only when it is exactly the site's own public HTTPS address, for an HTTPS request to that host. Every other value is passed on unchanged and is still refused by DELTA, so the protection stays on. See `docs\02-windows-installation.md`, "The origin rule".
-  - New IIS and NGINX configurations get the rule from the templates. `setup-iis.ps1` also permits the `HTTP_ORIGIN` server variable machine-wide, next to the forwarded headers.
-  - `setup.ps1` brings an existing IIS site or installer-generated NGINX `delta.conf` that proxies to DELTA up to date automatically after an install or update:
-    - Only the origin rule is inserted or updated. Every other rule, header, location and binding is kept.
-    - The current file is backed up to `<AppRoot>-backups\proxy-origin-<timestamp>\` with restore instructions.
-    - The change is validated by IIS itself, or by `nginx -t` and a reload.
-    - Any failure restores the previous file exactly.
-    - Layouts that cannot be edited safely are reported with the reason and left unchanged. This covers server-level rules, more than one host name, a custom `Origin` header, and ARR `preserveHostHeader` turned off, among others.
-    - A proxy problem never undoes or stops the DELTA update.
-  - The management menu (`setup.ps1` → M) offers the same repair when it finds a configuration without the rule.
-  - `doctor.ps1` and `setup-iis.ps1` report a missing rule and offer the same in-place repair.
-- HTTPS-only for IIS: when a site terminates TLS itself (an HTTPS binding with its certificate) and also has an HTTP binding for the same host, plain-HTTP requests for that host are redirected permanently to HTTPS.
-  - The redirect is the rule `DELTA HTTPS only`, added in place by `setup.ps1` and by `setup-iis.ps1` after it configures a certificate.
-  - Requests marked `X-Forwarded-Proto: https` by a TLS-offloading front end are not redirected, so there is no loop.
-  - An administrator's own HTTPS redirect is respected.
-  - The rule is removed again if the site loses its HTTPS binding.
-  - The NGINX HTTPS template already redirected port 80.
-- Topology check before any proxy change. Two cases stop with a report and change nothing: TLS terminated by a front end that forwards plain HTTP (`PUBLIC_URL` is https but the proxy has no TLS for the host), and an HTTPS binding whose certificate is missing. In these topologies the origin rule cannot work, and a redirect could loop.
-- The origin rule is treated as temporary. setup.ps1 checks the running DELTA's behaviour, not its version, before adding or keeping it, using a dummy login with the proxy's forwarded headers.
-  - If a future runtime handles the reverse proxy itself, the rule is not added, and an existing installer-managed rule is retired.
-  - Retirement removes only the exact installer-managed rule, keeps a backup, and confirms afterwards that logins still pass through the proxy. If that check fails, the rule is restored.
-  - A rule changed by hand is never removed.
-  - See `docs\02-windows-installation.md`, "Compatibility and retirement".
-- `tools\test-delta-reverse-proxy-origin.ps1` covers the rule's patterns, the in-place edits of `web.config` and `delta.conf` (including the v1.0.15 layouts and custom configurations), the templates, and backup and rollback.
+**Note:** Unblock the ZIP file before extracting it to avoid potential Windows restrictions when running the PowerShell scripts. Only unblock files downloaded from the official release page and follow your organization's PowerShell execution policies.
 
-### Security
-
-- `SESSION_SECRET` is now unique to each installation. Until v1.0.15 a fresh installation copied the example value from `.env.example`.
-  - A fresh installation gets a newly generated secret: 48 random bytes from the operating system's cryptographic random generator, base64url-encoded. `.env.example` now carries only a placeholder.
-  - An update replaces the secret only when it is missing, empty, the placeholder, or a value that was published: the former `.env.example` example or DELTA's development default. An operator's own value is never changed. A value shorter than 32 characters is kept, with a warning.
-  - After a replacement everyone signed in to DELTA must sign in again once. Setup says so during the run and on the completion screen. No data is changed.
-  - The secret is never shown or logged. The `.env` is backed up first, and a failed update that restores the previous application files restores the previous `.env` with them.
-  - The copies of `.env` inside the pre-deployment backup, and a `.env` put back by an automatic restore, are now restricted to Administrators and SYSTEM, like `.env` itself.
-  - `tools\test-delta-session-secret.ps1` covers detection, generation, fresh install, update, idempotency, Recreate, the backup, the permissions, and that no secret reaches the console.
-- The recommended Node.js baseline is now **24.24.0**, the 24.x LTS ("Krypton") release of the Node.js December 9, 2026 security releases (highest severity on the 24.x line: HIGH). It was 24.22.3.
-  - An older Node.js is offered the upgrade, as before. An installed Node.js that is equal to or newer than 24.24.0, including a newer major, is kept and never downgraded.
-  - The MSI digest comes from the release's signed `SHASUMS256.txt`, and setup still verifies it before running the MSI.
-  - The critical `JSON.parse` advisory of December 2026 affects Node.js 26 only. Node.js 24 is not affected.
+After the update, users may need to sign in to DELTA again once.
 
 ## [1.0.15]
 
